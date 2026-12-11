@@ -1,0 +1,25 @@
+{
+  "lead-write-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/guard-write.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "lead-context-injector": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/pre-invocation.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

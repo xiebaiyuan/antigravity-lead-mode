@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="leadRing" x1="18" y1="18" x2="110" y2="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="55%" stop-color="#4F46E5" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </linearGradient>
+    <linearGradient id="leadArrow" x1="64" y1="24" x2="64" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#4F46E5" />
+    </linearGradient>
+  </defs>
+  <!-- Outer compass ring with ~10% margin (12.8px) -->
+  <circle cx="64" cy="64" r="49" stroke="url(#leadRing)" stroke-width="5.5" />
+  <!-- Cardinal compass ticks -->
+  <path d="M64 15V23M64 105V113M15 64H23M105 64H113" stroke="url(#leadRing)" stroke-width="4.5" stroke-linecap="round" />
+  <!-- Formation wing arcs linking subordinate nodes -->
+  <path d="M38 82L64 56L90 82" stroke="#6366F1" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.85" />
+  <!-- Lead chevron / compass needle -->
+  <path d="M64 27L84 72L64 62L44 72L64 27Z" fill="url(#leadArrow)" stroke="#0F172A" stroke-opacity="0.18" stroke-width="1.5" stroke-linejoin="round" />
+  <!-- Subordinate formation nodes -->
+  <circle cx="38" cy="84" r="6.5" fill="#38BDF8" stroke="#1E1B4B" stroke-width="2" />
+  <circle cx="90" cy="84" r="6.5" fill="#7C3AED" stroke="#1E1B4B" stroke-width="2" />
+  <circle cx="64" cy="94" r="5.5" fill="#4F46E5" stroke="#1E1B4B" stroke-width="2" />
+  <!-- Center pivot -->
+  <circle cx="64" cy="54" r="4" fill="#FFFFFF" />
+</svg>

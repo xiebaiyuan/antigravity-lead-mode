@@ -1,0 +1,20 @@
+{
+  "name": "antigravity-lead-mode",
+  "version": "0.1.0",
+  "description": "Lead Mode plugin for Antigravity: subagent orchestration, write-guard hooks, decision inbox, shared task board, and MCP App.",
+  "type": "module",
+  "license": "MIT",
+  "author": "xiebaiyuan",
+  "homepage": "https://github.com/xiebaiyuan/antigravity-lead-mode",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xiebaiyuan/antigravity-lead-mode.git"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {}
+}

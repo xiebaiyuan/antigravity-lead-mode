@@ -1,0 +1,19 @@
+{
+  "name": "antigravity-lead-mode-app",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "MCP App (SEP-1865) single-file UI for Lead Decision Inbox & Task Overview",
+  "scripts": {
+    "build": "node ../scripts/build-app.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/client": "^2.5.0",
+    "@modelcontextprotocol/core": "^2.5.0",
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

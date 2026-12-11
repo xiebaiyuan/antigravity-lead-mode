@@ -1,0 +1,20 @@
+{
+  "name": "antigravity-lead-mode",
+  "displayName": "Lead Mode",
+  "version": "0.1.0",
+  "description": "面向 Antigravity 的 Lead 领航协同插件：主会话专注拆解、协调与验收，通过防误写守卫、待决策收件箱、共享任务板与子代理活动观测实现低噪音多代理协作。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "开启 Lead 模式，帮我把当前需求拆解成并行子任务并分派执行成员",
+    "打开 Lead 决策箱，列出所有待拍板事项和共享任务板状态",
+    "查看当前子代理的最近活动，并生成一份团队进展摘要报告"
+  ],
+  "author": {
+    "name": "Antigravity Lead Mode Team"
+  },
+  "homepage": "https://github.com/xiebaiyuan/antigravity-lead-mode",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xiebaiyuan/antigravity-lead-mode"
+  }
+}

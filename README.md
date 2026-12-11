@@ -1,0 +1,95 @@
+<div align="center">
+
+# antigravity-lead-mode
+
+A native Lead workflow plugin for Google Antigravity: the Lead clarifies requirements, plans, delegates, and reports verified conclusions, while subagents explore, build in isolated workspaces, and run independent verification. Antigravity provides the subagent runtime; this plugin provides the discipline, control plane, write guard, and interactive decision inbox.
+
+English | [中文](README.zh-CN.md)
+
+</div>
+
+## What it is
+
+`antigravity-lead-mode` brings structured multi-agent orchestration to Antigravity without altering your everyday single-agent sessions. When inactive, it stays completely out of the way. When activated for a session, it enforces a clean split between the **control plane** (Lead) and the **work plane** (subagents).
+
+Core components bundled in this plugin:
+
+- **Lean standing trigger rule** ([rules/AGENTS.md](rules/AGENTS.md)): Under 25 lines with zero YAML frontmatter. Keeps default sessions untouched and activates Lead mode on demand.
+- **MCP Control Plane Server** (`mcp_config.json`):
+  - **Session lifecycle**: `lead_mode_activate` (supports `effort`, `cwd`, `allow_reports`), `lead_mode_deactivate`, `lead_mode_status`.
+  - **Shared task board**: `lead_task_create`, `lead_task_update`, `lead_task_list` with `priority` (`main` / `support` / `side`), `blocked_by` dependencies, and built-in `write_scope` overlap conflict detection.
+  - **Non-blocking decision inbox + MCP App**: `lead_decision_post` (`single` / `multi` / `freeform`, IDs `dec-1`, `dec-2`, ...), `lead_decision_list` (opens the interactive **Lead Decision Inbox** / **Lead 决策箱** side-pane app showing both decisions and the shared task board), `lead_decision_answer`, `lead_decision_clear`.
+  - **Read-only activity inspection**: `lead_activity` discovers spawned subagents and reads bounded recent events from `<appDataDir>/brain/<subagent-id>/.system_generated/logs/transcript.jsonl` strictly for stall troubleshooting (never for progress polling).
+- **Hooks (`hooks.json`)**:
+  - **`PreToolUse` write guard**: While Lead mode is active on the root session, blocks direct writes to business source code and repo docs while allowing `.scratch/` ledgers (`anchor.md`, `leftovers.md`), `reports/` team digests, and the conversation artifact directory (subagents are unaffected).
+  - **`PreInvocation` context reminder**: Injects concise active-session Lead status reminders so boundaries stay visible across turns.
+- **Two runtime skills**:
+  - [skills/lead-mode/SKILL.md](skills/lead-mode/SKILL.md) plus four on-demand reference guides under `skills/lead-mode/references/`.
+  - [skills/team-digest/SKILL.md](skills/team-digest/SKILL.md) for six-section end-of-effort team digests saved to `reports/<YYYY-MM-DD>-<effort>.md`.
+
+## Quick start
+
+1. **Install the plugin** from [xiebaiyuan/antigravity-lead-mode](https://github.com/xiebaiyuan/antigravity-lead-mode) into your Antigravity plugins directory and make sure it is enabled on the **Customizations** page:
+
+   ```bash
+   git clone https://github.com/xiebaiyuan/antigravity-lead-mode.git ~/.gemini/config/plugins/antigravity-lead-mode
+   ```
+
+2. **Activate on demand in any session**: Tell the agent **"开启 Lead 模式"** (or **"Start Lead mode"** / **"Orchestrate this in Lead mode"**).
+3. The agent calls `lead_mode_activate`, loads the `lead-mode` skill, and begins acting strictly as Lead—clarifying requirements, scoping criteria `#1..#M`, delegating execution to subagents, and verifying evidence before reporting back.
+4. When done, call `lead_mode_deactivate` (or ask the agent to exit Lead mode) to lift the `PreToolUse` write guard.
+
+## How delegation works
+
+### 1. Control plane vs. work plane
+
+The Lead handles requirement refinement, architecture tradeoffs, task decomposition, delegation, and evidence-backed reporting. Reading repositories, editing code, running builds/tests, checking logs, and verifying diffs go to subagents (`define_subagent`, `invoke_subagent`, `send_message`, `manage_subagents`, `manage_task`, and `run_workflow` for large mechanical fan-outs).
+
+Two narrow exceptions let the Lead answer directly without spawning a member: trivial questions that need zero file reads or commands, and reading one or two local log lines when delegating would cost more than checking directly.
+
+### 2. Priority triage, physical write isolation & task board
+
+- **Three-tier triage**: Every task is tagged **Primary** (serves criterion `#k`), **Supporting** (blocking prerequisite with an explicit stop line), or **Side** (logged directly into `.scratch/<effort>/leftovers.md` and excluded from parallel queues until primary criteria pass).
+- **Physical isolation via Antigravity `Workspace`**: Read-only scouts/verifiers and non-overlapping small edits use `Workspace: "inherit"`; parallel authors editing or building simultaneously use `Workspace: "share"`; high-risk refactors use `Workspace: "branch"`. Always integrate edits before calling `manage_subagents(kill)`.
+- **Conflict detection**: `lead_task_create` and `lead_task_update` check `write_scope` overlaps on the shared task board so parallel tasks never silently collide.
+- **Durable worklogs**: Every member maintains `.scratch/<effort>/worklog-<mate>.md` (append-only rounds) so progress survives long sessions and handoffs.
+
+### 3. Passive wakeup (zero polling) & non-blocking decision inbox
+
+Antigravity automatically wakes the Lead when a subagent sends a message or completes. The Lead dispatches all ready parallel subagents in one turn, states who was dispatched and what it is waiting for, and ends its turn immediately—never polling `manage_subagents(list)`, `lead_activity`, `lead_task_list`, or timers.
+
+When a non-blocking tradeoff arises on one branch, the Lead posts it with `lead_decision_post` (`dec-1`, `dec-2`, ...) and opens the side-pane **Lead Decision Inbox** via `lead_decision_list` so you can answer asynchronously while independent primary tracks keep moving.
+
+### 4. Three-tier verification, guardrails & team digest
+
+Members return a 4-state closing contract (`DONE`, `DONE_WITH_CONCERNS`, `BLOCKED`, `NEEDS_CONTEXT`) with four blocks (Conclusion / File List / Verification Output / Spec Deviations). All reports are treated as claims until verified:
+
+- **Direct pass verification**: Docs/notes or small low-risk code edits (<= 3 files, no public contract/security/irreversible changes, full green deterministic command output + `git diff --stat`) verified read-only by the Lead.
+- **Light diff verification**: Moderate code edits with strong automated test coverage audited read-only by a lightweight (`flash`) independent subagent for scope creep or silent test weakening.
+- **Full independent verification**: Core architecture/contract/security changes, multi-member merges, complex under-tested logic, or post-rework changes independently re-run by a fresh non-implementing member.
+
+Seven acceptance guardrails enforce a strict budget (max 1 independent verification per single round, max 2 across long-horizon efforts; max 2 total rework rounds; default-pass presumption with a strict 3-item blocker whitelist; verbatim 4-part defect packets; regression locks). Any effort with 2+ members or 2+ rounds finishes by writing a six-section digest to `reports/<YYYY-MM-DD>-<effort>.md` via `team-digest`.
+
+## Platform boundaries & `/swarm` support
+
+- **Model switching & context compaction**: Standard `invoke_subagent` does not support switching an existing subagent's model mid-flight or forcing context compaction from a plugin. When upgrading to `pro` after 2 stagnant rounds or recovering from context degradation, the member writes its `worklog` and `handoff-<mate>-<n>.md`, merges isolated workspace changes, and a fresh subagent takes over at the target `Model` tier (`inherit` / `pro` / `flash` / `flash_lite`).
+- **`/swarm` compatibility**: When you explicitly start a `/swarm` session, `skills/lead-mode/references/swarm-integration.md` maps Lead workflows onto `swarm(action="add" / "status" / "model" / "kill" / "title")`, including history-preserving mid-flight model switching via `swarm(action="model")` and `fork` with mandatory identity-switch headers. Outside explicit `/swarm` sessions, `swarm` tools are never called.
+
+## Documentation index
+
+| Document | Purpose |
+|---|---|
+| [rules/AGENTS.md](rules/AGENTS.md) | Standing session-activation trigger rule (<= 25 lines) |
+| [skills/lead-mode/SKILL.md](skills/lead-mode/SKILL.md) | Core Lead operating discipline |
+| [skills/lead-mode/references/member-models.md](skills/lead-mode/references/member-models.md) | Per-role `Model` tier selection (`inherit`/`pro`/`flash`/`flash_lite`) and escalation |
+| [skills/lead-mode/references/long-horizon.md](skills/lead-mode/references/long-horizon.md) | Multi-round control loop, `anchor.md`, `N/M` progress ledger, and 2-round stall stop-loss |
+| [skills/lead-mode/references/handoff-and-escalation.md](skills/lead-mode/references/handoff-and-escalation.md) | Context-degradation handoff (4-step ladder), worklog/handoff schemas, and plan-only specialist escalation |
+| [skills/lead-mode/references/swarm-integration.md](skills/lead-mode/references/swarm-integration.md) | Compatibility guide for explicit `/swarm` sessions |
+| [skills/team-digest/SKILL.md](skills/team-digest/SKILL.md) | Six-section end-of-effort team digest spec and 3-layer evidence sourcing |
+| [GLOSSARY.md](GLOSSARY.md) | Shared domain glossary (Chinese) |
+
+## Attribution & License
+
+The Lead operating methodology, triage discipline, four-state closing contract, tiered verification guardrails, long-horizon stop-loss loop, and six-section team digest format are adapted from [xiebaiyuan/dsh-lead-mode](https://github.com/xiebaiyuan/dsh-lead-mode) (release `0.3.4`), re-architected from the ground up for Google Antigravity's native subagent, workspace isolation, hook, and MCP App architecture.
+
+MIT License.
