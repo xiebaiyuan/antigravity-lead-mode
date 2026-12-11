@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to release or re-upload (e.g. v0.1.0)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Resolve and checkout target tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+            if [ -z "${TAG}" ]; then
+              TAG="$(git describe --tags --exact-match HEAD 2>/dev/null || true)"
+            fi
+            if [ -z "${TAG}" ]; then
+              echo "::error::No tag provided and HEAD is not tagged. Pass the 'tag' input (e.g. v0.1.0)."
+              exit 1
+            fi
+            if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "::error::Tag '${TAG}' does not exist in this repository."
+              exit 1
+            fi
+            git checkout --detach "refs/tags/${TAG}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid tag format '${TAG}'. Expected vX.Y.Z (optional prerelease suffix)."
+            exit 1
+          fi
+          echo "TAG=${TAG}" >> "${GITHUB_ENV}"
+          echo "Resolved release tag: ${TAG}"
+
+      - name: Verify tag matches package versions
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          const tag = process.env.TAG || '';
+          const expected = tag.replace(/^v/, '');
+          const pluginVer = JSON.parse(fs.readFileSync('plugin.json', 'utf8')).version;
+          const pkgVer = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
+          const mcpSrc = fs.readFileSync('scripts/mcp-server.mjs', 'utf8');
+          const match = mcpSrc.match(/const\s+SERVER_VERSION\s*=\s*['"]([^'"]+)['"]/);
+          if (!match) {
+            throw new Error('SERVER_VERSION not found in scripts/mcp-server.mjs');
+          }
+          const mcpVer = match[1];
+          if (!expected || pluginVer !== expected || pkgVer !== expected || mcpVer !== expected) {
+            throw new Error(
+              `Version mismatch for tag ${tag}: expected=${expected}, plugin.json=${pluginVer}, package.json=${pkgVer}, mcp-server.mjs=${mcpVer}`
+            );
+          }
+          console.log(`All versions match tag ${tag} (${expected})`);
+          EOF
+
+      - name: Run unit tests
+        run: node --test test/*.test.mjs
+
+      - name: Package release archives
+        run: |
+          set -euo pipefail
+          RELEASE_DIR="${RUNNER_TEMP}/release"
+          STAGE_ROOT="${RELEASE_DIR}/stage"
+          PKG_DIR="${STAGE_ROOT}/antigravity-lead-mode"
+          DIST_DIR="${RELEASE_DIR}/dist"
+
+          rm -rf "${RELEASE_DIR}"
+          mkdir -p "${PKG_DIR}/app" "${DIST_DIR}"
+
+          for f in plugin.json package.json mcp_config.json hooks.json LICENSE README.md README.zh-CN.md GLOSSARY.md; do
+            cp -p "${f}" "${PKG_DIR}/${f}"
+          done
+
+          for d in assets lib rules scripts skills; do
+            cp -R "${d}" "${PKG_DIR}/${d}"
+          done
+
+          cp -p "app/inbox.html" "${PKG_DIR}/app/inbox.html"
+
+          TARBALL="antigravity-lead-mode-${TAG}.tar.gz"
+          ZIPFILE="antigravity-lead-mode-${TAG}.zip"
+
+          tar -czf "${DIST_DIR}/${TARBALL}" -C "${STAGE_ROOT}" antigravity-lead-mode
+          (cd "${STAGE_ROOT}" && zip -qr "${DIST_DIR}/${ZIPFILE}" antigravity-lead-mode)
+          (cd "${DIST_DIR}" && sha256sum "${TARBALL}" "${ZIPFILE}" > SHA256SUMS.txt)
+
+          echo "Generated release artifacts:"
+          ls -lh "${DIST_DIR}"
+          cat "${DIST_DIR}/SHA256SUMS.txt"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="${RUNNER_TEMP}/release/dist"
+          TARBALL="${DIST_DIR}/antigravity-lead-mode-${TAG}.tar.gz"
+          ZIPFILE="${DIST_DIR}/antigravity-lead-mode-${TAG}.zip"
+          CHECKSUMS="${DIST_DIR}/SHA256SUMS.txt"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; updating assets with --clobber"
+            gh release upload "${TAG}" "${TARBALL}" "${ZIPFILE}" "${CHECKSUMS}" --clobber
+          elif [[ "${TAG}" == *-* ]]; then
+            echo "Creating prerelease ${TAG}"
+            gh release create "${TAG}" "${TARBALL}" "${ZIPFILE}" "${CHECKSUMS}" \
+              --title "${TAG}" \
+              --generate-notes \
+              --prerelease
+          else
+            echo "Creating release ${TAG}"
+            gh release create "${TAG}" "${TARBALL}" "${ZIPFILE}" "${CHECKSUMS}" \
+              --title "${TAG}" \
+              --generate-notes
+          fi

@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 22]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Verify version consistency
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          const pluginVer = JSON.parse(fs.readFileSync('plugin.json', 'utf8')).version;
+          const pkgVer = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
+          const mcpSrc = fs.readFileSync('scripts/mcp-server.mjs', 'utf8');
+          const match = mcpSrc.match(/const\s+SERVER_VERSION\s*=\s*['"]([^'"]+)['"]/);
+          if (!match) {
+            throw new Error('SERVER_VERSION not found in scripts/mcp-server.mjs');
+          }
+          const mcpVer = match[1];
+          if (!pluginVer || pluginVer !== pkgVer || pluginVer !== mcpVer) {
+            throw new Error(`Version mismatch: plugin.json=${pluginVer}, package.json=${pkgVer}, mcp-server.mjs=${mcpVer}`);
+          }
+          console.log(`Version check passed: ${pluginVer}`);
+          EOF
+
+      - name: Run unit tests
+        run: node --test test/*.test.mjs
+
+  verify-app-build:
+    name: Verify MCP App build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install app build dependencies
+        run: npm --prefix app ci
+
+      - name: Rebuild app/inbox.html and verify no drift
+        run: |
+          node scripts/build-app.mjs
+          git diff --exit-code app/inbox.html
