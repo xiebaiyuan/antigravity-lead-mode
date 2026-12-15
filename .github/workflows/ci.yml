@@ -47,7 +47,7 @@ jobs:
           '
 
       - name: Run unit tests
-        run: node --test test
+        run: node --test
 
   verify-app-build:
     name: Verify MCP App build

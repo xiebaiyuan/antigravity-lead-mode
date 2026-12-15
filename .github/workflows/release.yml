@@ -79,7 +79,7 @@ jobs:
           '
 
       - name: Run unit tests
-        run: node --test test
+        run: node --test
 
       - name: Rebuild app/inbox.html and verify no drift
         run: |
