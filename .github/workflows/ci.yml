@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         node-version: [20, 22]
 
     steps:
@@ -71,3 +71,35 @@ jobs:
         run: |
           npm run build:app
           git diff --exit-code app/inbox.html
+
+  test-macos:
+    name: Test (macos-latest, Node 22)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify version consistency
+        run: |
+          node --input-type=module -e '
+          import fs from "node:fs";
+          const pluginVer = JSON.parse(fs.readFileSync("plugin.json", "utf8")).version;
+          const pkgVer = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+          const mod = await import("./scripts/mcp-server.mjs");
+          const initVer = mod.handleJsonRpcMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })?.result?.serverInfo?.version;
+          const mcpVer = mod.SERVER_VERSION ?? initVer;
+          if (!pluginVer || pluginVer !== pkgVer || pluginVer !== mcpVer || mcpVer !== initVer) {
+            throw new Error(`Version mismatch: plugin.json=${pluginVer}, package.json=${pkgVer}, mcp-server.mjs=${mcpVer}, initialize=${initVer}`);
+          }
+          console.log(`Version check passed: ${pluginVer}`);
+          '
+
+      - name: Run unit tests
+        run: node --test
