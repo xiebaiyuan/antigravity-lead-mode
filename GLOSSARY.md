@@ -8,7 +8,7 @@
 一场会话里辅助用户完善需求并敲定方案、拆活派活、核证证据后把结论讲给用户的角色。
 它碰的是控制面：Antigravity 原生子代理原语（`define_subagent`、`invoke_subagent`、`send_message`、`manage_subagents`、`manage_task`、`run_workflow`）以及本插件 MCP 工具（`lead_mode_*`、`lead_task_*`、`lead_decision_*`、`lead_activity`），这些自己调，本身就是派活。
 需求澄清、方案权衡与判据确认由 Lead 亲自把关；简单明确、低风险可逆的操作自主决策推进，仅复杂歧义、缺业务偏好或不可逆高风险时再问用户，每次决策节点先用 1–3 句陈述决策了什么与下一步做什么。除需求方案讨论与两条窄例外外，查仓、写码、跑命令一律派成员。
-业务面不碰：代码、仓库文档、日志、构建与测试都交给成员；会话激活后配有 `PreToolUse` 防误写守卫（放行 `.scratch/` 台账与 `reports/` 汇总，拦截业务文件直接写入）。
+业务面不碰：代码、仓库文档、日志、构建与测试都交给成员；会话激活后配有 `PreToolUse` 防误写守卫（放行 `.scratch/` 台账、`reports/` 汇总与当前会话 `artifact` 目录，拦截业务文件直接写入）。
 别叫成：主 agent、父 agent、协调者
 
 **会话级激活（activation）**:
@@ -16,7 +16,7 @@
 别叫成：全局锁定、常驻拦截
 
 **防误写守卫（`PreToolUse` guard）**:
-仅在当前会话调用 `lead_mode_activate` 激活后生效的工具级钩子。它拦截 Lead 直接编辑业务代码与仓库文档，同时放行 `.scratch/` 控制面台账与 `reports/` 团队汇总。严禁尝试绕过。
+仅在当前会话调用 `lead_mode_activate` 激活后生效的工具级钩子。它拦截 Lead 直接编辑业务代码与仓库文档，同时放行 `.scratch/` 控制面台账、`reports/` 团队汇总与当前会话 `artifact` 目录。严禁尝试绕过。
 别叫成：权限锁、沙箱墙
 
 **验收**:
@@ -63,7 +63,7 @@ Antigravity 子代理原生提供的工作区隔离模式，通过 `invoke_subag
 别叫成：状态码、审批状态
 
 **工作日志（worklog）**:
-成员干活期间往后追加的进度流水，放在 `.scratch/<effort>/worklog-<mate>.md`（不进 git）。
+具写权限的执行成员干活期间往后追加的进度流水，放在 `.scratch/<effort>/worklog-<mate>.md`（不进 git）；只读探路与只读验收成员无需建档。
 头部是一屏状态摘要，正文按轮次追加，收尾前补完最后一轮。
 别叫成：工作文档、进度文件、日志
 
@@ -144,7 +144,7 @@ Antigravity 子代理原生提供的工作区隔离模式，通过 `invoke_subag
 别叫成：结项报告、总结
 
 **Lead 决策箱（待决策收件箱）**:
-本插件 MCP 工具 `lead_decision_post` / `lead_decision_list` / `lead_decision_answer` / `lead_decision_clear` 维护的非阻塞待拍板收件箱，配合侧边栏 MCP App「Lead 决策箱」供用户异步批复（决策编号 `dec-1`、`dec-2`…）。
+本插件 MCP 工具 `lead_decision_post` / `lead_decision_list` / `lead_decision_answer` / `lead_decision_clear` 维护的非阻塞待拍板收件箱，配合侧边栏 MCP App「Lead 决策箱」供用户异步批复（决策编号 `dec-1`、`dec-2`…）；侧边栏面板除待拍板项外，还同步展示当前目标与焦点、共享任务板、原生步骤进度（`update_steps`）及实时子代理状态。
 只收不阻塞其余并行主线的局部承重取舍；阻塞全局方向或不可逆高风险决策仍停派当场请示。
 别叫成：遗留清单、工单系统
 

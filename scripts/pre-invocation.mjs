@@ -1,8 +1,52 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { pendingDecisionCount } from '../lib/decisions.mjs';
-import { detectSourceContext, resolveDataDir } from '../lib/state.mjs';
+import os from 'node:os';
+import path from 'node:path';
+import { isMainModule, readStdin } from '../lib/cli-utils.mjs';
+
+const UNRESOLVED_PLACEHOLDER_RE = /\$\{[A-Z0-9_]+\}/;
+
+let stateMod = null;
+let decisionsMod = null;
+
+function resolveDataDirFast(env = process.env) {
+  const candidates = [env?.LEAD_MODE_DATA_DIR, env?.PLUGIN_DATA];
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed || UNRESOLVED_PLACEHOLDER_RE.test(trimmed)) continue;
+    return path.resolve(trimmed);
+  }
+  return path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'antigravity-lead-mode');
+}
+
+function hasSessionsDir(dataDir) {
+  if (!dataDir) return false;
+  try {
+    return fs.existsSync(path.join(dataDir, 'sessions'));
+  } catch {
+    return false;
+  }
+}
+
+async function ensureDepsLoaded() {
+  if (!stateMod || !decisionsMod) {
+    [stateMod, decisionsMod] = await Promise.all([
+      import('../lib/state.mjs'),
+      import('../lib/decisions.mjs'),
+    ]);
+  }
+}
+
+const IS_MAIN = isMainModule(import.meta.url);
+
+// When imported as a module (e.g., by tests), eagerly load dependencies so
+// synchronous callers of `evaluatePreInvocation` continue working seamlessly.
+// When invoked directly as a CLI hook, defer loading until invocationNum === 0
+// and `sessions/` exists so hot-path calls never load state/decisions/crypto.
+if (!IS_MAIN) {
+  await ensureDepsLoaded();
+}
 
 export function buildLeadRootReminder({ effort, pendingCount }) {
   const effortLabel = effort || 'default';
@@ -18,9 +62,9 @@ export function buildTeammateClosingSection({ effort }) {
   const effortLabel = effort || 'default';
   return (
     `[TEAMMATE_CLOSING_SECTION | effort: ${effortLabel}] 你是 Lead 派出的执行成员，请直接动手完成指派任务。` +
-    `第一步先建立 .scratch/${effortLabel}/worklog-<mate>.md 记录进展与关键发现；` +
+    `具写权限的执行成员第一步先建立 .scratch/${effortLabel}/worklog-<mate>.md；只读成员无需建档。` +
     `收尾汇报必须标注 4 态标签之一（DONE / DONE_WITH_CONCERNS / BLOCKED / NEEDS_CONTEXT），并包含四块内容：` +
-    `1) 完成了什么 2) 验证证据 3) 改动清单 4) 风险或阻塞项。`
+    `1) 结论 2) 文件清单 3) 验收输出 4) 偏离规格的地方。`
   );
 }
 
@@ -33,17 +77,25 @@ export function buildTeammateClosingSection({ effort }) {
 export function evaluatePreInvocation(
   stdinPayload = {},
   env = process.env,
-  dataDir = resolveDataDir(env),
+  dataDir = undefined,
 ) {
   // Only inject at invocationNum === 0 to avoid repeating after tool calls
   if (stdinPayload?.invocationNum !== 0) {
     return {};
   }
 
-  const ctx = detectSourceContext(stdinPayload, env, dataDir);
+  const effectiveDataDir =
+    dataDir ?? (stateMod ? stateMod.resolveDataDir(env) : resolveDataDirFast(env));
+
+  // Fast prune when Lead mode has never been activated in this dataDir
+  if (!hasSessionsDir(effectiveDataDir)) {
+    return {};
+  }
+
+  const ctx = stateMod.detectSourceContext(stdinPayload, env, effectiveDataDir);
 
   if (ctx.isLeadRoot) {
-    const pendingCount = pendingDecisionCount(ctx.currentId, dataDir);
+    const pendingCount = decisionsMod.pendingDecisionCount(ctx.currentId, effectiveDataDir);
     const message = buildLeadRootReminder({
       effort: ctx.state?.effort,
       pendingCount,
@@ -78,18 +130,6 @@ export function evaluatePreInvocation(
   return {};
 }
 
-function readStdin() {
-  return new Promise((resolve) => {
-    let data = '';
-    process.stdin.setEncoding('utf8');
-    process.stdin.on('data', (chunk) => {
-      data += chunk;
-    });
-    process.stdin.on('end', () => resolve(data));
-    process.stdin.on('error', () => resolve(data));
-  });
-}
-
 async function main() {
   try {
     const raw = await readStdin();
@@ -98,22 +138,27 @@ async function main() {
       return;
     }
     const payload = JSON.parse(raw);
-    const result = evaluatePreInvocation(payload, process.env);
+
+    // Cold-start fast prune: exit immediately without loading state.mjs / decisions.mjs
+    if (payload?.invocationNum !== 0) {
+      process.stdout.write('{}\n');
+      return;
+    }
+
+    const dataDir = resolveDataDirFast(process.env);
+    if (!hasSessionsDir(dataDir)) {
+      process.stdout.write('{}\n');
+      return;
+    }
+
+    await ensureDepsLoaded();
+    const result = evaluatePreInvocation(payload, process.env, dataDir);
     process.stdout.write(`${JSON.stringify(result)}\n`);
   } catch {
     process.stdout.write('{}\n');
   }
 }
 
-function isMainModule() {
-  if (!process.argv[1]) return false;
-  try {
-    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]);
-  } catch {
-    return import.meta.url === pathToFileURL(process.argv[1]).href;
-  }
-}
-
-if (isMainModule()) {
+if (IS_MAIN) {
   main();
 }

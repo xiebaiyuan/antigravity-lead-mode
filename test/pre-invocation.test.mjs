@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { postDecision } from '../lib/decisions.mjs';
 import { activateLeadMode } from '../lib/state.mjs';
 import { evaluatePreInvocation } from '../scripts/pre-invocation.mjs';
@@ -94,6 +94,14 @@ test('pre-invocation: Lead subagent gets TEAMMATE_CLOSING_SECTION at invocationN
     assert.match(msg, /DONE_WITH_CONCERNS/);
     assert.match(msg, /BLOCKED/);
     assert.match(msg, /NEEDS_CONTEXT/);
+    assert.ok(
+      msg.includes('1) 结论 2) 文件清单 3) 验收输出 4) 偏离规格的地方'),
+      `expected unified 4-section closing template, got: ${msg}`,
+    );
+    assert.ok(
+      msg.includes('具写权限的执行成员第一步先建立 .scratch/feature-x/worklog-<mate>.md；只读成员无需建档'),
+      `expected read-only vs write worklog distinction, got: ${msg}`,
+    );
 
     const out1 = evaluatePreInvocation({ conversationId: subId, invocationNum: 1 }, env, dataDir);
     assert.deepEqual(out1, {});
@@ -163,7 +171,11 @@ test('pre-invocation subprocess: invoking scripts/pre-invocation.mjs through a s
     const tmpLinkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lead-pre-sym-'));
     try {
       const symlinkRoot = path.join(tmpLinkDir, 'symlinked-plugin');
-      fs.symlinkSync(PLUGIN_ROOT, symlinkRoot);
+      fs.symlinkSync(
+        path.resolve(PLUGIN_ROOT),
+        symlinkRoot,
+        process.platform === 'win32' ? 'junction' : 'dir',
+      );
       const symlinkScript = path.join(symlinkRoot, 'scripts', 'pre-invocation.mjs');
 
       const proc = spawnSync(process.execPath, [symlinkScript], {
@@ -186,6 +198,136 @@ test('pre-invocation subprocess: invoking scripts/pre-invocation.mjs through a s
       assert.match(parsed.injectSteps[0].systemMessage.systemMessage, /Lead/);
     } finally {
       fs.rmSync(tmpLinkDir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('pre-invocation subprocess: fast-prune at invocationNum=1 or missing sessions/ returns {} without loading state.mjs/decisions.mjs', () => {
+  withTempDataDir((dataDir) => {
+    const hookTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lead-pre-lazy-hook-'));
+    try {
+      const preloadPath = path.join(hookTmpDir, 'track-preload.mjs');
+      const loaderPath = path.join(hookTmpDir, 'track-loader.mjs');
+
+      fs.writeFileSync(
+        loaderPath,
+        `import fs from 'node:fs';
+export async function resolve(specifier, context, nextResolve) {
+  const res = await nextResolve(specifier, context);
+  if (process.env.MODULE_LOG_FILE && res?.url) {
+    fs.appendFileSync(process.env.MODULE_LOG_FILE, res.url + '\\n');
+  }
+  return res;
+}
+`,
+        'utf8',
+      );
+
+      fs.writeFileSync(
+        preloadPath,
+        `import fs from 'node:fs';
+import module from 'node:module';
+import { pathToFileURL } from 'node:url';
+if (typeof module.registerHooks === 'function') {
+  module.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const res = nextResolve(specifier, context);
+      if (process.env.MODULE_LOG_FILE && res?.url) {
+        fs.appendFileSync(process.env.MODULE_LOG_FILE, res.url + '\\n');
+      }
+      return res;
+    },
+  });
+} else if (typeof module.register === 'function') {
+  module.register(pathToFileURL(${JSON.stringify(loaderPath)}).href);
+}
+`,
+        'utf8',
+      );
+
+      const runWithTracking = (payload, targetDataDir, sourceMeta = null) => {
+        const logFile = path.join(hookTmpDir, `loaded-${Date.now()}-${Math.random().toString(16).slice(2)}.log`);
+        const env = {
+          ...process.env,
+          LEAD_MODE_DATA_DIR: targetDataDir,
+          MODULE_LOG_FILE: logFile,
+        };
+        if (sourceMeta) {
+          env.ANTIGRAVITY_SOURCE_METADATA = JSON.stringify(sourceMeta);
+        } else {
+          delete env.ANTIGRAVITY_SOURCE_METADATA;
+        }
+        const proc = spawnSync(
+          process.execPath,
+          ['--import', pathToFileURL(preloadPath).href, PRE_INVOCATION_SCRIPT],
+          {
+            cwd: PLUGIN_ROOT,
+            input: JSON.stringify(payload),
+            encoding: 'utf8',
+            env,
+          },
+        );
+        assert.equal(proc.status, 0, `hook exited non-zero: ${proc.stderr}`);
+        const output = JSON.parse(proc.stdout.trim());
+        const loaded = fs.existsSync(logFile)
+          ? fs.readFileSync(logFile, 'utf8').split(/\r?\n/).filter(Boolean)
+          : [];
+        return { output, loaded };
+      };
+
+      // Case 1: sessions/ directory does NOT exist at invocationNum=0 -> fast prune, no state/decisions loaded
+      const emptyDataDir = path.join(hookTmpDir, 'empty-data-no-sessions');
+      fs.mkdirSync(emptyDataDir, { recursive: true });
+      const resNoSessions = runWithTracking(
+        { conversationId: 'conv-fresh', invocationNum: 0 },
+        emptyDataDir,
+      );
+      assert.deepEqual(resNoSessions.output, {});
+      assert.ok(
+        resNoSessions.loaded.some((u) => u.endsWith('/lib/cli-utils.mjs')),
+        'tracker hook should observe cli-utils.mjs',
+      );
+      assert.equal(
+        resNoSessions.loaded.some((u) => u.endsWith('/lib/state.mjs') || u.endsWith('/lib/decisions.mjs')),
+        false,
+        `expected state.mjs/decisions.mjs not to be loaded when sessions/ is absent, got: ${resNoSessions.loaded.join(', ')}`,
+      );
+
+      // Activate a Lead session so sessions/ now exists
+      const rootId = 'conv-lazy-active';
+      activateLeadMode({ conversationId: rootId, effort: 'lazy-e' }, dataDir);
+      const rootMeta = { conversationId: rootId, rootConversationId: rootId };
+
+      // Case 2: invocationNum=1 with active Lead session -> fast prune, no state/decisions loaded
+      const resInv1 = runWithTracking(
+        { conversationId: rootId, invocationNum: 1 },
+        dataDir,
+        rootMeta,
+      );
+      assert.deepEqual(resInv1.output, {});
+      assert.equal(
+        resInv1.loaded.some((u) => u.endsWith('/lib/state.mjs') || u.endsWith('/lib/decisions.mjs')),
+        false,
+        `expected state.mjs/decisions.mjs not to be loaded at invocationNum=1, got: ${resInv1.loaded.join(', ')}`,
+      );
+
+      // Case 3 (positive control): invocationNum=0 with active Lead session DOES load state.mjs & decisions.mjs
+      const resInv0 = runWithTracking(
+        { conversationId: rootId, invocationNum: 0 },
+        dataDir,
+        rootMeta,
+      );
+      assert.equal(resInv0.output.injectSteps.length, 1);
+      assert.ok(
+        resInv0.loaded.some((u) => u.endsWith('/lib/state.mjs')),
+        'expected state.mjs to be loaded on active invocationNum=0',
+      );
+      assert.ok(
+        resInv0.loaded.some((u) => u.endsWith('/lib/decisions.mjs')),
+        'expected decisions.mjs to be loaded on active invocationNum=0',
+      );
+    } finally {
+      fs.rmSync(hookTmpDir, { recursive: true, force: true });
     }
   });
 });

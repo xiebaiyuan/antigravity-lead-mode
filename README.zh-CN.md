@@ -16,9 +16,9 @@ Google Antigravity 原生 Lead 工作法插件：Lead 亲自把关需求、拆�
 
 - **极简触发规则**（[rules/AGENTS.md](rules/AGENTS.md)）：控制在 25 行以内、无 YAML frontmatter，最小化常驻上下文开销，按需激活。
 - **MCP 控制面服务**（`mcp_config.json`）：
-  - **会话激活与自检**：`lead_mode_activate`（支持 `effort`、`cwd`、`allow_reports`）、`lead_mode_deactivate`、`lead_mode_status`。
+  - **会话激活与自检**：`lead_mode_activate`（支持 `effort`、`cwd`、`goal`、`allow_reports`）、`lead_mode_deactivate`、`lead_mode_status`。
   - **共享任务板**：`lead_task_create`、`lead_task_update`、`lead_task_list`，支持 `priority`（`main` / `support` / `side`）、`blocked_by` 依赖与内置 `write_scope` 重叠冲突检测。
-  - **非阻塞待决策收件箱 + MCP App 侧边栏**：`lead_decision_post`（支持 `single` / `multi` / `freeform`，编号 `dec-1`、`dec-2`…）、`lead_decision_list`（在侧边栏渲染可交互的**「Lead 决策箱」**面板，同步展示待决项与共享任务板）、`lead_decision_answer`、`lead_decision_clear`。
+  - **非阻塞待决策收件箱 + MCP App 侧边栏**：`lead_decision_post`（支持 `single` / `multi` / `freeform`，编号 `dec-1`、`dec-2`…）、`lead_decision_list`（在侧边栏渲染可交互的**「Lead 决策箱」**面板，展示当前目标与焦点——目标自动按 `goal` → `anchor.md` → 首条用户请求回退，并同步呈现 `update_steps` 实时步骤进度、共享任务板、实时子代理成员状态与待决策项，支持激活态 5s 静默自动同步与多活跃会话切换）、`lead_decision_answer`、`lead_decision_clear`。
   - **子代理只读活动观测**：`lead_activity`（发现子代理并有界读取 `<appDataDir>/brain/<subagent-id>/.system_generated/logs/transcript.jsonl`，仅用于怀疑卡死时排障，严禁轮询进度）。
 - **工具与回合钩子（`hooks.json`）**：
   - **`PreToolUse` 防误写守卫**：会话激活期间，拦截 Lead 根会话直接修改业务代码与仓库文档，自动放行 `.scratch/` 控制面台账、`reports/` 团队汇总与会话 artifact 目录（子代理写入不受拦截）。
@@ -39,6 +39,8 @@ Google Antigravity 原生 Lead 工作法插件：Lead 亲自把关需求、拆�
 3. Agent 会先调用 `lead_mode_activate` 并读取 `lead-mode` 技能，随后按 Lead 纪律开展工作：澄清需求并定 `#1..#M` 判据、并行派发子代理、核实证据并交付。
 4. 任务结束后，让 Agent 调用 `lead_mode_deactivate`（或说退出 Lead 模式）即可解除当前会话的防误写守卫。
 
+本地开发时，运行 `npm test` 执行测试，修改 `app/src/` 后运行 `npm run build:app` 重新构建 `app/inbox.html`。
+
 ## 工作方式
 
 ### 1. 控制面与业务面分离
@@ -52,7 +54,7 @@ Lead 亲自把关需求澄清、盲区提示、方案权衡与验收判据，只
 - **三级判级**：拆活时把任务分为**主目标**（对应编号判据 `#1..#M`）、**支撑**（阻塞主目标的前置活，必须写明停止线）与**枝节**（直接入 `.scratch/<effort>/leftovers.md`，主目标未完不进并行队列）。
 - **物理写隔离（`Workspace`）**：只读探路、只读验收与不重叠小改用 `Workspace: "inherit"`；多个成员并行改码或并行构建首选 `Workspace: "share"`；高风险大范围重构用 `Workspace: "branch"`。回收隔离成员前务必先合入改动再调用 `manage_subagents(kill)`。
 - **写冲突拦截**：`lead_task_create` 与 `lead_task_update` 对 `write_scope` 做重叠检测，避免并行成员静默踩文件。
-- **落盘工作日志**：每位成员开工第一步建 `.scratch/<effort>/worklog-<mate>.md`（只追加轮次），长会话与换人交接不丢过程。
+- **落盘工作日志**：具写权限的执行成员开工第一步建 `.scratch/<effort>/worklog-<mate>.md`（只追加轮次），长会话与换人交接不丢过程；只读探路与只读验收成员无需建 `worklog`。
 
 ### 3. 被动唤醒（严禁轮询）与非阻塞决策箱
 

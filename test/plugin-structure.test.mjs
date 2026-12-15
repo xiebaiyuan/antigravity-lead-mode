@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { SERVER_VERSION } from '../lib/mcp-tools.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -100,7 +101,7 @@ test('plugin-structure: mcp_config.json is valid and referenced server script ex
   assert.ok(fs.existsSync(scriptArg), `MCP server script does not exist: ${scriptArg}`);
 });
 
-test('plugin-structure: rules/AGENTS.md exists, has no YAML frontmatter, and is < 24000 bytes', () => {
+test('plugin-structure: rules/AGENTS.md exists, has no YAML frontmatter, < 25 lines, < 24000 bytes, and mentions key parameters', () => {
   const rulesPath = path.join(PLUGIN_ROOT, 'rules', 'AGENTS.md');
   assert.ok(fs.existsSync(rulesPath), 'rules/AGENTS.md must exist');
 
@@ -108,6 +109,44 @@ test('plugin-structure: rules/AGENTS.md exists, has no YAML frontmatter, and is 
   assert.equal(content.startsWith('---'), false, 'rules/AGENTS.md must not have YAML frontmatter');
   const byteSize = Buffer.byteLength(content, 'utf8');
   assert.ok(byteSize > 0 && byteSize < 24000, `rules/AGENTS.md byte size out of bounds: ${byteSize}`);
+
+  const lines = content.trimEnd().split(/\r?\n/);
+  assert.ok(lines.length < 25, `rules/AGENTS.md should be < 25 lines, got ${lines.length}`);
+  assert.ok(content.includes('conversation_id'), 'rules/AGENTS.md must mention conversation_id');
+  assert.ok(content.includes('cwd'), 'rules/AGENTS.md must mention cwd');
+  assert.ok(content.includes('goal'), 'rules/AGENTS.md must mention goal');
+  assert.ok(content.includes('artifact'), 'rules/AGENTS.md must mention artifact');
+});
+
+test('plugin-structure: package.json, plugin.json, and SERVER_VERSION share consistent version/author and include build:app', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'package.json'), 'utf8'));
+  const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
+
+  assert.equal(pkg.version, manifest.version, 'package.json version must match plugin.json version');
+  assert.equal(pkg.version, SERVER_VERSION, 'package.json version must match SERVER_VERSION');
+
+  const pkgAuthor = typeof pkg.author === 'string' ? pkg.author : pkg.author?.name;
+  const manifestAuthor = typeof manifest.author === 'string' ? manifest.author : manifest.author?.name;
+  assert.ok(pkgAuthor && pkgAuthor.length > 0);
+  assert.equal(pkgAuthor, manifestAuthor, 'package.json author must match plugin.json author');
+
+  assert.equal(typeof pkg.scripts?.['build:app'], 'string');
+  assert.ok(pkg.scripts['build:app'].trim().length > 0, 'package.json must define build:app script');
+});
+
+test('plugin-structure: all scripts/*.mjs have executable permission on POSIX platforms', () => {
+  if (process.platform === 'win32') return;
+  const scriptsDir = path.join(PLUGIN_ROOT, 'scripts');
+  const entries = fs.readdirSync(scriptsDir).filter((name) => name.endsWith('.mjs'));
+  assert.ok(entries.length > 0, 'expected scripts/*.mjs files');
+  for (const name of entries) {
+    const fullPath = path.join(scriptsDir, name);
+    const mode = fs.statSync(fullPath).mode;
+    assert.ok(
+      (mode & 0o111) !== 0,
+      `expected scripts/${name} to have executable permission bit set (mode=0o${(mode & 0o777).toString(8)})`,
+    );
+  }
 });
 
 test('plugin-structure: skills/lead-mode/SKILL.md and skills/team-digest/SKILL.md have valid frontmatter', () => {

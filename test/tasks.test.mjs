@@ -4,7 +4,15 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { activateLeadMode } from '../lib/state.mjs';
-import { createTask, listTasks, resolveTasksPath, updateTask } from '../lib/tasks.mjs';
+import {
+  createTask,
+  detectWriteScopeConflicts,
+  listTasks,
+  normalizeScopePattern,
+  resolveTasksPath,
+  scopesOverlap,
+  updateTask,
+} from '../lib/tasks.mjs';
 
 function withTempEnv(fn) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lead-tasks-test-'));
@@ -185,5 +193,173 @@ test('tasks: write_scope conflict detection (parent/child, same file, non-overla
       dataDir,
     );
     assert.deepEqual(t6.scopeConflicts, []);
+  });
+});
+
+test('tasks: scope normalization handles ".", "./", "..", and extension globs without false positives', () => {
+  // "." and "./" normalize to whole-repo wildcard and conflict with any repo path
+  assert.deepEqual(normalizeScopePattern('.'), { prefix: '', ext: null, isExtGlob: false });
+  assert.deepEqual(normalizeScopePattern('./'), { prefix: '', ext: null, isExtGlob: false });
+  assert.equal(scopesOverlap('.', 'src/app.ts'), true);
+  assert.equal(scopesOverlap('./', 'docs/readme.md'), true);
+  assert.equal(scopesOverlap('src/app.ts', '.'), true);
+
+  // ".." normalization collapses segments before comparison
+  assert.equal(scopesOverlap('src/api/../auth/a.js', 'src/auth/a.js'), true);
+  assert.equal(scopesOverlap('src/api/../auth/a.js', 'src/auth/'), true);
+  assert.equal(scopesOverlap('src/api/../auth/a.js', 'src/api/b.js'), false);
+
+  // Extension globs: "**/*.md" does not falsely conflict with "src/app.ts", but conflicts with "docs/readme.md" & "docs/"
+  assert.equal(scopesOverlap('**/*.md', 'src/app.ts'), false);
+  assert.equal(scopesOverlap('src/app.ts', '**/*.md'), false);
+  assert.equal(scopesOverlap('**/*.md', 'docs/readme.md'), true);
+  assert.equal(scopesOverlap('docs/readme.md', '**/*.md'), true);
+  assert.equal(scopesOverlap('**/*.md', 'docs/'), true);
+  assert.equal(scopesOverlap('docs/', '**/*.md'), true);
+
+  // Prefix-scoped extension globs
+  assert.equal(scopesOverlap('src/**/*.ts', 'src/core/a.test.ts'), true);
+  assert.equal(scopesOverlap('src/**/*.ts', 'src/core/a.js'), false);
+  assert.equal(scopesOverlap('src/**/*.ts', 'lib/core/a.ts'), false);
+  assert.equal(scopesOverlap('**/*.md', '**/*.ts'), false);
+});
+
+test('tasks: direct & transitive blocked_by serial tasks skip conflict, while blocked status is handled symmetrically', () => {
+  withTempEnv(({ dataDir, workspaceDir }) => {
+    const ctx = { conversationId: 'conv-tasks-deps', cwd: workspaceDir, effort: 'deps' };
+
+    // Task 1: owns src/auth/
+    const t1 = createTask(
+      ctx,
+      { subject: 'Step 1', status: 'in_progress', write_scope: ['src/auth/'] },
+      dataDir,
+    );
+    assert.deepEqual(t1.scopeConflicts, []);
+
+    // Task 2: directly blocked_by task-1, overlaps src/auth/login.js -> NO conflict
+    const t2 = createTask(
+      ctx,
+      {
+        subject: 'Step 2',
+        status: 'blocked',
+        blocked_by: ['task-1'],
+        write_scope: ['src/auth/login.js'],
+      },
+      dataDir,
+    );
+    assert.deepEqual(t2.scopeConflicts, []);
+
+    // Task 3: transitively blocked_by task-2 (-> task-1), overlaps src/auth/ -> NO conflict with task-1 or task-2
+    const t3 = createTask(
+      ctx,
+      {
+        subject: 'Step 3',
+        status: 'pending',
+        blocked_by: ['2'],
+        write_scope: ['src/auth/'],
+      },
+      dataDir,
+    );
+    assert.deepEqual(t3.scopeConflicts, []);
+
+    // Updating task-1 should also NOT report conflicts with its downstream dependents task-2/task-3
+    const upd1 = updateTask(ctx, 'task-1', { description: 'Updated' }, dataDir);
+    assert.deepEqual(upd1.scopeConflicts, []);
+
+    // Symmetric blocked status: an independent blocked task (no blocked_by link) DOES conflict
+    const t4 = createTask(
+      ctx,
+      {
+        subject: 'Independent blocked task',
+        status: 'blocked',
+        write_scope: ['src/billing/'],
+      },
+      dataDir,
+    );
+    assert.deepEqual(t4.scopeConflicts, []);
+
+    // Another unrelated task touching src/billing/pay.js conflicts with blocked task-4
+    const t5 = createTask(
+      ctx,
+      {
+        subject: 'Parallel billing task',
+        status: 'pending',
+        write_scope: ['src/billing/pay.js'],
+      },
+      dataDir,
+    );
+    assert.equal(t5.scopeConflicts.length, 1);
+    assert.equal(t5.scopeConflicts[0].taskId, 'task-4');
+
+    // Creating a blocked task without blocked_by that overlaps an existing active task also detects conflict
+    const t6 = createTask(
+      ctx,
+      {
+        subject: 'Unlinked blocked auth task',
+        status: 'blocked',
+        write_scope: ['src/auth/session.js'],
+      },
+      dataDir,
+    );
+    assert.ok(t6.scopeConflicts.length >= 1);
+
+    // Direct helper check with array form of blocked_by
+    const directConflicts = detectWriteScopeConflicts(['src/auth/'], t3.tasks, null, ['task-3']);
+    assert.equal(
+      directConflicts.some((c) => c.taskId === 'task-1' || c.taskId === 'task-2' || c.taskId === 'task-3'),
+      false,
+    );
+  });
+});
+
+test('tasks: createTask/updateTask validate status & priority, and updateTask clears owner on null or empty string', () => {
+  withTempEnv(({ dataDir, workspaceDir }) => {
+    const ctx = { conversationId: 'conv-tasks-validation', cwd: workspaceDir, effort: 'val' };
+
+    assert.throws(() => createTask(ctx, { subject: '   ' }, dataDir), /non-empty subject/);
+    assert.throws(
+      () => createTask(ctx, { subject: 'Bad status', status: 'done' }, dataDir),
+      /Invalid task status/,
+    );
+    assert.throws(
+      () => createTask(ctx, { subject: 'Bad priority', priority: 'urgent' }, dataDir),
+      /Invalid task priority/,
+    );
+
+    const created = createTask(
+      ctx,
+      { subject: 'Valid task', owner: 'alice', status: 'pending', priority: 'main' },
+      dataDir,
+    );
+    assert.equal(created.task.owner, 'alice');
+
+    assert.throws(
+      () => updateTask(ctx, created.task.id, { status: 'invalid_state' }, dataDir),
+      /Invalid task status/,
+    );
+    assert.throws(
+      () => updateTask(ctx, created.task.id, { priority: 'p0' }, dataDir),
+      /Invalid task priority/,
+    );
+    assert.throws(
+      () => updateTask(ctx, 'task-999', { status: 'completed' }, dataDir),
+      /Task not found/,
+    );
+
+    // Clear owner with null
+    const clearedNull = updateTask(ctx, created.task.id, { owner: null }, dataDir);
+    assert.equal(clearedNull.task.owner, null);
+
+    // Re-assign owner then clear with empty string ""
+    const reassigned = updateTask(ctx, created.task.id, { owner: 'bob' }, dataDir);
+    assert.equal(reassigned.task.owner, 'bob');
+
+    const clearedEmpty = updateTask(ctx, created.task.id, { owner: '' }, dataDir);
+    assert.equal(clearedEmpty.task.owner, null);
+
+    // Re-assign then clear with whitespace
+    updateTask(ctx, created.task.id, { owner: 'carol' }, dataDir);
+    const clearedSpaces = updateTask(ctx, created.task.id, { owner: '   ' }, dataDir);
+    assert.equal(clearedSpaces.task.owner, null);
   });
 });

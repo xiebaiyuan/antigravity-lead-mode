@@ -1,19 +1,6 @@
 #!/usr/bin/env node
-import fs from 'node:fs';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isMainModule, readStdin } from '../lib/cli-utils.mjs';
 import { evaluateWriteGuard } from '../lib/guard.mjs';
-
-function readStdin() {
-  return new Promise((resolve) => {
-    let data = '';
-    process.stdin.setEncoding('utf8');
-    process.stdin.on('data', (chunk) => {
-      data += chunk;
-    });
-    process.stdin.on('end', () => resolve(data));
-    process.stdin.on('error', () => resolve(data));
-  });
-}
 
 async function main() {
   try {
@@ -31,15 +18,6 @@ async function main() {
   }
 }
 
-function isMainModule() {
-  if (!process.argv[1]) return false;
-  try {
-    return fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1]);
-  } catch {
-    return import.meta.url === pathToFileURL(process.argv[1]).href;
-  }
-}
-
-if (isMainModule()) {
+if (isMainModule(import.meta.url)) {
   main();
 }

@@ -9,8 +9,10 @@ import {
   clearDecision,
   getDecisionsPath,
   listDecisions,
+  normalizeOptions,
   pendingDecisionCount,
   postDecision,
+  resolveDecisionAnswer,
 } from '../lib/decisions.mjs';
 
 function withTempDataDir(fn) {
@@ -172,5 +174,172 @@ test('decisions: enforces MAX_DECISIONS (200) limit, evicting resolved first, an
     const dirEntries = fs.readdirSync(path.dirname(targetFile));
     const tmpFiles = dirEntries.filter((f) => f.endsWith('.tmp'));
     assert.deepEqual(tmpFiles, []);
+  });
+});
+
+test('decisions: normalizeOptions generates contiguous keys after blanks and rejects duplicate keys', () => {
+  const opts = normalizeOptions(['', '   ', 'SQLite', 'Postgres']);
+  assert.deepEqual(opts, [
+    { key: '1', label: 'SQLite' },
+    { key: '2', label: 'Postgres' },
+  ]);
+
+  // Duplicate explicit keys (case-insensitive) throw
+  assert.throws(
+    () =>
+      normalizeOptions([
+        { key: 'db', label: 'SQLite' },
+        { key: 'DB', label: 'Postgres' },
+      ]),
+    /Duplicate decision option key/,
+  );
+
+  // Duplicate between auto-numbered string and explicit object key throws
+  assert.throws(
+    () => normalizeOptions(['First', { key: '1', label: 'Conflict' }]),
+    /Duplicate decision option key/,
+  );
+});
+
+test('decisions: single/multi with empty options auto-normalize to freeform', () => {
+  withTempDataDir((dataDir) => {
+    const convId = 'conv-dec-freeform-norm';
+
+    const d1 = postDecision(
+      convId,
+      { title: 'Empty single', question: 'Q1', kind: 'single', options: [] },
+      dataDir,
+    );
+    assert.equal(d1.item.kind, 'freeform');
+    assert.deepEqual(d1.item.options, []);
+
+    const d2 = postDecision(
+      convId,
+      { title: 'Empty multi', question: 'Q2', kind: 'multi', options: ['', '   '] },
+      dataDir,
+    );
+    assert.equal(d2.item.kind, 'freeform');
+    assert.deepEqual(d2.item.options, []);
+  });
+});
+
+test('decisions: multi answerLabel maps mixed option + freeform clearly and omits label for pure freeform', () => {
+  withTempDataDir((dataDir) => {
+    const convId = 'conv-dec-multi-mixed';
+
+    const posted = postDecision(
+      convId,
+      {
+        title: 'OS support',
+        question: 'Which OS?',
+        kind: 'multi',
+        options: [
+          { key: 'mac', label: 'macOS' },
+          { key: 'linux', label: 'Linux' },
+        ],
+      },
+      dataDir,
+    );
+
+    // Mixed option + freeform
+    const mixed = answerDecision(convId, posted.item.id, 'mac, freebsd', dataDir);
+    assert.equal(mixed.item.answer, 'mac, freebsd');
+    assert.deepEqual(mixed.item.selectedKeys, ['mac']);
+    assert.equal(mixed.item.answerLabel, 'macOS, freebsd');
+
+    // Pure freeform on multi -> answerLabel must NOT be fabricated
+    const pureFree = answerDecision(convId, posted.item.id, 'freebsd, solaris', dataDir);
+    assert.equal(pureFree.item.answer, 'freebsd, solaris');
+    assert.equal('selectedKeys' in pureFree.item, false);
+    assert.equal('answerLabel' in pureFree.item, false);
+
+    // Direct resolveDecisionAnswer check for pure freeform multi & single
+    const resolvedMultiFree = resolveDecisionAnswer(posted.item, 'freebsd, solaris');
+    assert.deepEqual(resolvedMultiFree, {
+      answer: 'freebsd, solaris',
+      selectedKeys: [],
+      answerLabel: null,
+    });
+  });
+});
+
+test('decisions: clearDecision on an answered item wipes answer, answerLabel, selectedKeys, and answeredAt', () => {
+  withTempDataDir((dataDir) => {
+    const convId = 'conv-dec-clear-answered';
+    const posted = postDecision(
+      convId,
+      {
+        title: 'Engine choice',
+        question: 'Pick engine',
+        kind: 'single',
+        options: [
+          { key: 'v8', label: 'V8 Engine' },
+          { key: 'jsc', label: 'JavaScriptCore' },
+        ],
+      },
+      dataDir,
+    );
+
+    const answered = answerDecision(convId, posted.item.id, 'v8', dataDir);
+    assert.equal(answered.item.status, 'answered');
+    assert.equal(answered.item.answer, 'v8');
+    assert.equal(answered.item.answerLabel, 'V8 Engine');
+    assert.deepEqual(answered.item.selectedKeys, ['v8']);
+    assert.ok(answered.item.answeredAt);
+
+    const cleared = clearDecision(convId, posted.item.id, 'Superseded by new design', dataDir);
+    assert.equal(cleared.item.status, 'cleared');
+    assert.equal(cleared.item.answer, null);
+    assert.equal('answerLabel' in cleared.item, false);
+    assert.equal('selectedKeys' in cleared.item, false);
+    assert.equal('answeredAt' in cleared.item, false);
+    assert.equal(cleared.item.clearReason, 'Superseded by new design');
+
+    // Confirm persisted on disk without stale answer fields
+    const reloaded = listDecisions(convId, { status: 'all' }, dataDir)[0];
+    assert.equal(reloaded.status, 'cleared');
+    assert.equal(reloaded.answer, null);
+    assert.equal('answerLabel' in reloaded, false);
+    assert.equal('selectedKeys' in reloaded, false);
+    assert.equal('answeredAt' in reloaded, false);
+  });
+});
+
+test('decisions: MAX_DECISIONS (200) saturation with all-pending items evicts oldest pending items', () => {
+  withTempDataDir((dataDir) => {
+    const convId = 'conv-dec-all-pending-limit';
+
+    // Post 204 pending items (none answered/cleared)
+    for (let i = 1; i <= MAX_DECISIONS + 4; i += 1) {
+      postDecision(convId, { title: `Pending ${i}`, question: `Q ${i}`, kind: 'freeform' }, dataDir);
+    }
+
+    const all = listDecisions(convId, { status: 'all' }, dataDir);
+    assert.equal(all.length, MAX_DECISIONS);
+    assert.equal(all[0].id, 'dec-5');
+    assert.equal(all[all.length - 1].id, `dec-${MAX_DECISIONS + 4}`);
+    assert.equal(pendingDecisionCount(convId, dataDir), MAX_DECISIONS);
+
+    // Next decision continues monotonic sequence
+    const next = postDecision(convId, { title: 'Next', question: 'Q next' }, dataDir);
+    assert.equal(next.item.id, `dec-${MAX_DECISIONS + 5}`);
+    assert.equal(next.items.length, MAX_DECISIONS);
+    assert.equal(next.items[0].id, 'dec-6');
+  });
+});
+
+test('decisions: validation errors on missing conversationId, empty prompt/answer, or unknown ID', () => {
+  withTempDataDir((dataDir) => {
+    const convId = 'conv-dec-errors';
+    assert.throws(() => postDecision('', { title: 'T' }, dataDir), /requires a conversationId/);
+    assert.throws(() => postDecision(convId, {}, dataDir), /requires title or question/);
+    assert.throws(() => answerDecision('', 'dec-1', 'x', dataDir), /requires a conversationId/);
+    assert.throws(() => answerDecision(convId, 'dec-999', 'x', dataDir), /Decision not found/);
+    assert.throws(() => clearDecision('', 'dec-1', '', dataDir), /requires a conversationId/);
+    assert.throws(() => clearDecision(convId, 'dec-999', '', dataDir), /Decision not found/);
+
+    const posted = postDecision(convId, { title: 'Need input', question: 'Q' }, dataDir);
+    assert.throws(() => answerDecision(convId, posted.item.id, '', dataDir), /answer cannot be empty/);
+    assert.throws(() => answerDecision(convId, posted.item.id, null, dataDir), /answer cannot be empty/);
   });
 });

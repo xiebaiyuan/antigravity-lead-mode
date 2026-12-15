@@ -23,12 +23,17 @@ function escapeInlineStyle(css) {
   return css.replace(/<\/style/gi, '<\\/style');
 }
 
+const MAX_RECOMMENDED_BYTES = 450 * 1024;
+
 async function build() {
+  let zodLocaleTrimHits = 0;
+
   const jsResult = await esbuild.build({
     entryPoints: [SRC_JS],
     absWorkingDir: APP_DIR,
     bundle: true,
     write: false,
+    metafile: true,
     format: 'iife',
     platform: 'browser',
     target: ['es2022'],
@@ -39,19 +44,29 @@ async function build() {
       {
         name: 'trim-unused-zod-locales',
         setup(buildApi) {
-          buildApi.onLoad({ filter: /zod[\\/]v4[\\/]locales[\\/]index\.js$/ }, () => ({
-            contents: 'export { default as en } from "./en.js";',
-            loader: 'js',
-          }));
+          buildApi.onLoad({ filter: /zod[\\/]v4[\\/]locales[\\/]index\.js$/ }, () => {
+            zodLocaleTrimHits += 1;
+            return {
+              contents: 'export { default as en } from "./en.js";',
+              loader: 'js',
+            };
+          });
         },
       },
     ],
   });
 
+  if (zodLocaleTrimHits === 0) {
+    console.error(
+      '[build-app] WARNING: trim-unused-zod-locales matched 0 files. zod internal locale path may have changed and bundle trimming may be ineffective.',
+    );
+  }
+
   if (!jsResult.outputFiles || jsResult.outputFiles.length === 0) {
     throw new Error('esbuild produced no JavaScript output');
   }
   const bundledJs = jsResult.outputFiles[0].text;
+  const inputModuleCount = jsResult.metafile ? Object.keys(jsResult.metafile.inputs || {}).length : 0;
 
   const rawCss = fs.readFileSync(SRC_CSS, 'utf8');
   const cssResult = await esbuild.transform(rawCss, {
@@ -77,7 +92,18 @@ async function build() {
   fs.writeFileSync(OUT_HTML, html, 'utf8');
   const bytes = Buffer.byteLength(html, 'utf8');
   const kb = (bytes / 1024).toFixed(1);
-  console.log(`[build-app] Built ${path.relative(ROOT_DIR, OUT_HTML)} (${kb} KB / ${bytes} bytes)`);
+  const jsBytes = Buffer.byteLength(bundledJs.trim(), 'utf8');
+  const cssBytes = Buffer.byteLength(cssResult.code.trim(), 'utf8');
+
+  if (bytes > MAX_RECOMMENDED_BYTES) {
+    console.error(
+      `[build-app] WARNING: ${path.relative(ROOT_DIR, OUT_HTML)} size (${kb} KB / ${bytes} bytes) exceeds 450 KB (${MAX_RECOMMENDED_BYTES} bytes) threshold.`,
+    );
+  }
+
+  console.log(
+    `[build-app] Built ${path.relative(ROOT_DIR, OUT_HTML)} (${kb} KB / ${bytes} bytes | js: ${jsBytes} B, css: ${cssBytes} B, modules: ${inputModuleCount}, zod locale trims: ${zodLocaleTrimHits})`,
+  );
 }
 
 build().catch((err) => {

@@ -61,28 +61,31 @@ jobs:
 
       - name: Verify tag matches package versions
         run: |
-          node --input-type=module <<'EOF'
-          import fs from 'node:fs';
-          const tag = process.env.TAG || '';
-          const expected = tag.replace(/^v/, '');
-          const pluginVer = JSON.parse(fs.readFileSync('plugin.json', 'utf8')).version;
-          const pkgVer = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
-          const mcpSrc = fs.readFileSync('scripts/mcp-server.mjs', 'utf8');
-          const match = mcpSrc.match(/const\s+SERVER_VERSION\s*=\s*['"]([^'"]+)['"]/);
-          if (!match) {
-            throw new Error('SERVER_VERSION not found in scripts/mcp-server.mjs');
-          }
-          const mcpVer = match[1];
-          if (!expected || pluginVer !== expected || pkgVer !== expected || mcpVer !== expected) {
+          node --input-type=module -e '
+          import fs from "node:fs";
+          const tag = process.env.TAG || "";
+          const expected = tag.replace(/^v/, "");
+          const pluginVer = JSON.parse(fs.readFileSync("plugin.json", "utf8")).version;
+          const pkgVer = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+          const mod = await import("./scripts/mcp-server.mjs");
+          const initVer = mod.handleJsonRpcMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })?.result?.serverInfo?.version;
+          const mcpVer = mod.SERVER_VERSION ?? initVer;
+          if (!expected || pluginVer !== expected || pkgVer !== expected || mcpVer !== expected || initVer !== expected) {
             throw new Error(
-              `Version mismatch for tag ${tag}: expected=${expected}, plugin.json=${pluginVer}, package.json=${pkgVer}, mcp-server.mjs=${mcpVer}`
+              `Version mismatch for tag ${tag}: expected=${expected}, plugin.json=${pluginVer}, package.json=${pkgVer}, mcp-server.mjs=${mcpVer}, initialize=${initVer}`
             );
           }
           console.log(`All versions match tag ${tag} (${expected})`);
-          EOF
+          '
 
       - name: Run unit tests
-        run: node --test test/*.test.mjs
+        run: node --test test
+
+      - name: Rebuild app/inbox.html and verify no drift
+        run: |
+          npm ci --prefix app
+          npm run build:app
+          git diff --exit-code app/inbox.html
 
       - name: Package release archives
         run: |
@@ -115,6 +118,113 @@ jobs:
           echo "Generated release artifacts:"
           ls -lh "${DIST_DIR}"
           cat "${DIST_DIR}/SHA256SUMS.txt"
+
+      - name: Smoke test extracted release tarball
+        run: |
+          set -euo pipefail
+          DIST_DIR="${RUNNER_TEMP}/release/dist"
+          SMOKE_DIR="${RUNNER_TEMP}/release-smoke"
+          TARBALL="${DIST_DIR}/antigravity-lead-mode-${TAG}.tar.gz"
+
+          rm -rf "${SMOKE_DIR}"
+          mkdir -p "${SMOKE_DIR}"
+          tar -xzf "${TARBALL}" -C "${SMOKE_DIR}"
+
+          SMOKE_PKG="${SMOKE_DIR}/antigravity-lead-mode" \
+          SMOKE_DATA="${SMOKE_DIR}/data" \
+          node --input-type=module -e '
+          import assert from "node:assert/strict";
+          import { execFileSync } from "node:child_process";
+          import fs from "node:fs";
+          import path from "node:path";
+
+          const pkgDir = process.env.SMOKE_PKG;
+          const expectedVer = (process.env.TAG || "").replace(/^v/, "");
+          const env = {
+            ...process.env,
+            LEAD_MODE_DATA_DIR: process.env.SMOKE_DATA,
+            PLUGIN_ROOT: pkgDir,
+          };
+
+          const guardOut = execFileSync(process.execPath, [path.join(pkgDir, "scripts", "guard-write.mjs")], {
+            cwd: pkgDir,
+            env,
+            input: JSON.stringify({
+              conversationId: "smoke-conv",
+              toolCall: {
+                name: "write_file",
+                args: { Path: "src/index.js" },
+              },
+            }),
+            encoding: "utf8",
+            timeout: 10000,
+          }).trim();
+          const guardJson = JSON.parse(guardOut);
+          assert.equal(guardJson.decision, "allow", `Unexpected guard-write output: ${guardOut}`);
+
+          const preInvOut = execFileSync(process.execPath, [path.join(pkgDir, "scripts", "pre-invocation.mjs")], {
+            cwd: pkgDir,
+            env,
+            input: JSON.stringify({ invocationNum: 1 }),
+            encoding: "utf8",
+            timeout: 10000,
+          }).trim();
+          assert.deepEqual(JSON.parse(preInvOut), {}, `Unexpected pre-invocation output: ${preInvOut}`);
+
+          const mcpInput =
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2025-03-26",
+                capabilities: {},
+                clientInfo: { name: "release-smoke", version: "0.0.0" },
+              },
+            }) +
+            "\n" +
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 2,
+              method: "resources/read",
+              params: { uri: "ui://lead-mode/inbox.html" },
+            }) +
+            "\n";
+          const mcpOut = execFileSync(process.execPath, [path.join(pkgDir, "scripts", "mcp-server.mjs")], {
+            cwd: pkgDir,
+            env,
+            input: mcpInput,
+            encoding: "utf8",
+            timeout: 10000,
+          }).trim();
+          const mcpResponses = mcpOut.split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+          assert.equal(mcpResponses.length, 2, `Expected 2 MCP responses, got: ${mcpOut}`);
+
+          const [initJson, resJson] = mcpResponses;
+          assert.equal(initJson.jsonrpc, "2.0");
+          assert.equal(initJson.id, 1);
+          assert.equal(initJson.result?.serverInfo?.name, "antigravity-lead-mode");
+          assert.equal(initJson.result?.serverInfo?.version, expectedVer);
+
+          assert.equal(resJson.jsonrpc, "2.0");
+          assert.equal(resJson.id, 2);
+          const content = resJson.result?.contents?.[0];
+          assert.equal(content?.uri, "ui://lead-mode/inbox.html");
+          assert.equal(content?.mimeType, "text/html;profile=mcp-app");
+          assert.equal(typeof content?.text, "string");
+          const packagedHtml = fs.readFileSync(path.join(pkgDir, "app", "inbox.html"), "utf8");
+          assert.equal(content.text, packagedHtml, "resources/read HTML mismatch with packaged app/inbox.html");
+          assert.ok(
+            content.text.includes("<title>Lead 决策箱</title>") &&
+              content.text.includes("<div id=\"app\"></div>") &&
+              content.text.includes("<script>"),
+            "resources/read HTML missing built MCP App markers",
+          );
+          assert.equal(content.text.includes("UI 占位页"), false, "resources/read returned fallback placeholder page");
+          assert.equal(content.text.includes("未找到 app/inbox.html"), false, "resources/read returned fallback placeholder text");
+
+          console.log(`Release tarball smoke test passed (v${expectedVer})`);
+          '
 
       - name: Create or update GitHub Release
         env:

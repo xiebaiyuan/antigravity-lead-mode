@@ -16,9 +16,9 @@ Core components bundled in this plugin:
 
 - **Lean standing trigger rule** ([rules/AGENTS.md](rules/AGENTS.md)): Under 25 lines with zero YAML frontmatter. Keeps default sessions untouched and activates Lead mode on demand.
 - **MCP Control Plane Server** (`mcp_config.json`):
-  - **Session lifecycle**: `lead_mode_activate` (supports `effort`, `cwd`, `allow_reports`), `lead_mode_deactivate`, `lead_mode_status`.
+  - **Session lifecycle**: `lead_mode_activate` (supports `effort`, `cwd`, `goal`, `allow_reports`), `lead_mode_deactivate`, `lead_mode_status`.
   - **Shared task board**: `lead_task_create`, `lead_task_update`, `lead_task_list` with `priority` (`main` / `support` / `side`), `blocked_by` dependencies, and built-in `write_scope` overlap conflict detection.
-  - **Non-blocking decision inbox + MCP App**: `lead_decision_post` (`single` / `multi` / `freeform`, IDs `dec-1`, `dec-2`, ...), `lead_decision_list` (opens the interactive **Lead Decision Inbox** / **Lead 决策箱** side-pane app showing both decisions and the shared task board), `lead_decision_answer`, `lead_decision_clear`.
+  - **Non-blocking decision inbox + MCP App**: `lead_decision_post` (`single` / `multi` / `freeform`, IDs `dec-1`, `dec-2`, ...), `lead_decision_list` (opens the interactive **Lead Decision Inbox** / **Lead 决策箱** side-pane app displaying the current goal with automatic fallback `goal` → `anchor.md` → first user request, current focus, live step progress from `update_steps`, shared task board, real-time subagent status, and pending decisions, with 5s silent auto-sync while active and multi-session switching), `lead_decision_answer`, `lead_decision_clear`.
   - **Read-only activity inspection**: `lead_activity` discovers spawned subagents and reads bounded recent events from `<appDataDir>/brain/<subagent-id>/.system_generated/logs/transcript.jsonl` strictly for stall troubleshooting (never for progress polling).
 - **Hooks (`hooks.json`)**:
   - **`PreToolUse` write guard**: While Lead mode is active on the root session, blocks direct writes to business source code and repo docs while allowing `.scratch/` ledgers (`anchor.md`, `leftovers.md`), `reports/` team digests, and the conversation artifact directory (subagents are unaffected).
@@ -39,6 +39,8 @@ Core components bundled in this plugin:
 3. The agent calls `lead_mode_activate`, loads the `lead-mode` skill, and begins acting strictly as Lead—clarifying requirements, scoping criteria `#1..#M`, delegating execution to subagents, and verifying evidence before reporting back.
 4. When done, call `lead_mode_deactivate` (or ask the agent to exit Lead mode) to lift the `PreToolUse` write guard.
 
+For local development, run `npm test` to execute the test suite and `npm run build:app` to rebuild `app/inbox.html` from `app/src/`.
+
 ## How delegation works
 
 ### 1. Control plane vs. work plane
@@ -52,7 +54,7 @@ Two narrow exceptions let the Lead answer directly without spawning a member: tr
 - **Three-tier triage**: Every task is tagged **Primary** (serves criterion `#k`), **Supporting** (blocking prerequisite with an explicit stop line), or **Side** (logged directly into `.scratch/<effort>/leftovers.md` and excluded from parallel queues until primary criteria pass).
 - **Physical isolation via Antigravity `Workspace`**: Read-only scouts/verifiers and non-overlapping small edits use `Workspace: "inherit"`; parallel authors editing or building simultaneously use `Workspace: "share"`; high-risk refactors use `Workspace: "branch"`. Always integrate edits before calling `manage_subagents(kill)`.
 - **Conflict detection**: `lead_task_create` and `lead_task_update` check `write_scope` overlaps on the shared task board so parallel tasks never silently collide.
-- **Durable worklogs**: Every member maintains `.scratch/<effort>/worklog-<mate>.md` (append-only rounds) so progress survives long sessions and handoffs.
+- **Durable worklogs**: Write-enabled execution members maintain `.scratch/<effort>/worklog-<mate>.md` (append-only rounds) so progress survives long sessions and handoffs; read-only scouts and read-only verifiers do not need a worklog.
 
 ### 3. Passive wakeup (zero polling) & non-blocking decision inbox
 

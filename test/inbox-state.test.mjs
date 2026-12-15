@@ -1,0 +1,742 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  applyConversationInput,
+  applyStructuredPayloadState,
+  buildActionToolArgs,
+  buildRefreshToolArgs,
+  computeDataSignature,
+  createInitialState,
+  formatReceiptAnswer,
+  formatShortConversationId,
+  getDraftAnswer,
+  getOrCreateDraft,
+  partitionDecisions,
+  resetSessionScopedState,
+  resolveEffectiveKind,
+  sortSubagentsForDisplay,
+  sortTasksForDisplay,
+} from '../app/src/inbox-state.mjs';
+
+test('inbox-state: createInitialState returns isolated fresh instances with new metadata defaults', () => {
+  const s1 = createInitialState();
+  const s2 = createInitialState();
+
+  assert.notStrictEqual(s1, s2);
+  assert.notStrictEqual(s1.items, s2.items);
+  assert.notStrictEqual(s1.tasks, s2.tasks);
+  assert.notStrictEqual(s1.subagents, s2.subagents);
+  assert.notStrictEqual(s1.steps, s2.steps);
+  assert.notStrictEqual(s1.activeSessions, s2.activeSessions);
+  assert.notStrictEqual(s1.drafts, s2.drafts);
+  assert.notStrictEqual(s1.busyIds, s2.busyIds);
+  assert.notStrictEqual(s1.cardErrors, s2.cardErrors);
+  assert.notStrictEqual(s1.confirmClearIds, s2.confirmClearIds);
+
+  assert.equal(s1.goal, null);
+  assert.equal(s1.goalSource, null);
+  assert.equal(s1.currentFocus, null);
+  assert.equal(s1.lastSyncAt, null);
+  assert.equal(s1.autoRefresh, true);
+  assert.equal(s1.userSelectedTab, false);
+  assert.deepEqual(s1.subagents, []);
+  assert.deepEqual(s1.steps, []);
+  assert.deepEqual(s1.activeSessions, []);
+
+  s1.items.push({ id: 'dec-1' });
+  s1.subagents.push({ conversationId: 'sub-1' });
+  s1.steps.push({ title: 'step-1', status: 'done' });
+  s1.activeSessions.push({ conversationId: 'conv-1' });
+  s1.drafts.set('dec-1', { single: 'a', multi: new Set(['a']), text: 'hi' });
+  s1.busyIds.add('dec-1');
+  s1.cardErrors.set('dec-1', 'err');
+  s1.confirmClearIds.add('dec-1');
+
+  assert.equal(s2.items.length, 0);
+  assert.equal(s2.subagents.length, 0);
+  assert.equal(s2.steps.length, 0);
+  assert.equal(s2.activeSessions.length, 0);
+  assert.equal(s2.drafts.size, 0);
+  assert.equal(s2.busyIds.size, 0);
+  assert.equal(s2.cardErrors.size, 0);
+  assert.equal(s2.confirmClearIds.size, 0);
+});
+
+test('inbox-state: same-session refresh preserves uncommitted drafts and cardErrors', () => {
+  const state = createInitialState();
+
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-a',
+    active: true,
+    effort: 'sprint-1',
+    items: [
+      { id: 'dec-1', status: 'pending', kind: 'single', options: [{ key: 'a', label: 'A' }] },
+    ],
+    tasks: [{ id: 'task-1', status: 'pending' }],
+  });
+
+  const draft = getOrCreateDraft(state, 'dec-1');
+  draft.single = 'a';
+  state.cardErrors.set('dec-1', 'Temporary network error');
+  state.confirmClearIds.add('dec-1');
+  state.highlightedId = 'dec-1';
+
+  // Same-session refresh
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-a',
+    active: true,
+    effort: 'sprint-1',
+    items: [
+      { id: 'dec-1', status: 'pending', kind: 'single', options: [{ key: 'a', label: 'A' }] },
+      { id: 'dec-2', status: 'pending', kind: 'freeform', options: [] },
+    ],
+  });
+
+  assert.equal(state.conversationId, 'conv-a');
+  assert.equal(state.drafts.get('dec-1')?.single, 'a');
+  assert.equal(state.cardErrors.get('dec-1'), 'Temporary network error');
+  assert.equal(state.confirmClearIds.has('dec-1'), true);
+  assert.equal(state.highlightedId, 'dec-1');
+  assert.equal(state.items.length, 2);
+});
+
+test('inbox-state: switching sessions clears drafts/errors/highlight/busy/confirm and old lists', () => {
+  const state = createInitialState();
+
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-a',
+    active: true,
+    effort: 'eff-a',
+    items: [{ id: 'dec-1', status: 'pending', title: 'Session A dec-1' }],
+    tasks: [{ id: 'task-1', subject: 'Session A task' }],
+  });
+
+  const draftA = getOrCreateDraft(state, 'dec-1');
+  draftA.text = 'Uncommitted draft from A';
+  state.cardErrors.set('dec-1', 'Error in A');
+  state.busyIds.add('dec-1');
+  state.confirmClearIds.add('dec-1');
+  state.highlightedId = 'dec-1';
+
+  // 1. Switch conv-a -> conv-b via applyStructuredPayloadState
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-b',
+    active: true,
+    effort: 'eff-b',
+    items: [{ id: 'dec-1', status: 'pending', title: 'Session B dec-1' }],
+  });
+
+  assert.equal(state.conversationId, 'conv-b');
+  assert.equal(state.effort, 'eff-b');
+  assert.equal(state.drafts.size, 0, 'drafts from conv-a must not leak into conv-b dec-1');
+  assert.equal(state.cardErrors.size, 0);
+  assert.equal(state.busyIds.size, 0);
+  assert.equal(state.confirmClearIds.size, 0);
+  assert.equal(state.highlightedId, null);
+  assert.deepEqual(state.tasks, [], 'old tasks from conv-a must be cleared on session switch');
+  assert.equal(state.items.length, 1);
+  assert.equal(state.items[0].title, 'Session B dec-1');
+
+  // 2. Switch conv-b -> conv-c via applyConversationInput (before tool result arrives)
+  getOrCreateDraft(state, 'dec-1').text = 'Draft from B';
+  state.cardErrors.set('dec-1', 'Error in B');
+  state.busyIds.add('dec-1');
+  state.confirmClearIds.add('dec-1');
+  state.highlightedId = 'dec-1';
+
+  applyConversationInput(state, 'conv-c');
+  assert.equal(state.conversationId, 'conv-c');
+  assert.equal(state.drafts.size, 0);
+  assert.equal(state.cardErrors.size, 0);
+  assert.equal(state.busyIds.size, 0);
+  assert.equal(state.confirmClearIds.size, 0);
+  assert.equal(state.highlightedId, null);
+  assert.deepEqual(state.items, []);
+  assert.deepEqual(state.tasks, []);
+  assert.equal(state.active, null);
+  assert.equal(state.effort, null);
+  assert.equal(state.hydratedMeta, false);
+
+  // Calling applyConversationInput with blank/null or same ID is a no-op
+  getOrCreateDraft(state, 'dec-9').text = 'keep';
+  applyConversationInput(state, '   ');
+  applyConversationInput(state, 'conv-c');
+  assert.equal(state.conversationId, 'conv-c');
+  assert.equal(state.drafts.get('dec-9')?.text, 'keep');
+});
+
+test('inbox-state: statusFilter="pending" supports both full items and filtered subset without wiping resolved tab', () => {
+  const state = createInitialState();
+
+  // Case A: Modern server returns full items (pending + answered) alongside statusFilter: 'pending'
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-filter',
+    active: true,
+    statusFilter: 'pending',
+    items: [
+      { id: 'dec-1', status: 'pending', title: 'P1' },
+      { id: 'dec-2', status: 'answered', title: 'A1' },
+      { id: 'dec-3', status: 'cleared', title: 'C1' },
+    ],
+  });
+
+  assert.equal(state.items.length, 3);
+  const partA = partitionDecisions(state.items);
+  assert.equal(partA.pendingItems.length, 1);
+  assert.equal(partA.resolvedItems.length, 2);
+
+  // Case B: Older/subset server returns ONLY pending items with statusFilter: 'pending'
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-filter',
+    active: true,
+    statusFilter: 'pending',
+    items: [
+      { id: 'dec-1', status: 'pending', title: 'P1 updated' },
+      { id: 'dec-4', status: 'pending', title: 'P4 new' },
+    ],
+  });
+
+  const partB = partitionDecisions(state.items);
+  assert.equal(partB.pendingItems.length, 2);
+  assert.equal(partB.resolvedItems.length, 2, 'resolved items from same session must be preserved');
+  assert.deepEqual(
+    partB.resolvedItems.map((i) => i.id),
+    ['dec-2', 'dec-3'],
+  );
+});
+
+test('inbox-state: transitioning item to answered/cleared prunes confirmClearIds and highlightedId; conversationId=null resets state', () => {
+  const state = createInitialState();
+
+  // Post pending item (single item payload without items array)
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-trans',
+    item: { id: 'dec-1', status: 'pending', title: 'Q1' },
+  });
+  assert.equal(state.highlightedId, 'dec-1');
+  assert.equal(state.activeTab, 'pending');
+  assert.equal(state.items.length, 1);
+
+  state.confirmClearIds.add('dec-1');
+  getOrCreateDraft(state, 'dec-1').text = 'Draft before external answer';
+  state.cardErrors.set('dec-1', 'Stale error before external answer');
+
+  // Item becomes answered
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-trans',
+    item: { id: 'dec-1', status: 'answered', title: 'Q1', answer: 'yes' },
+  });
+  assert.equal(state.confirmClearIds.has('dec-1'), false);
+  assert.equal(state.drafts.has('dec-1'), false);
+  assert.equal(state.cardErrors.has('dec-1'), false);
+  assert.equal(state.highlightedId, null);
+  assert.equal(state.items[0].status, 'answered');
+
+  // Add second item then mark cleared via items array
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-trans',
+    item: { id: 'dec-2', status: 'pending', title: 'Q2' },
+  });
+  state.confirmClearIds.add('dec-2');
+  getOrCreateDraft(state, 'dec-2').text = 'Draft before external clear';
+  state.cardErrors.set('dec-2', 'Stale error before external clear');
+  assert.equal(state.highlightedId, 'dec-2');
+
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-trans',
+    items: [
+      { id: 'dec-1', status: 'answered', title: 'Q1', answer: 'yes' },
+      { id: 'dec-2', status: 'cleared', title: 'Q2', clearReason: 'obsolete' },
+    ],
+  });
+  assert.equal(state.confirmClearIds.has('dec-2'), false);
+  assert.equal(state.drafts.has('dec-2'), false);
+  assert.equal(state.cardErrors.has('dec-2'), false);
+  assert.equal(state.highlightedId, null);
+
+  // conversationId: null resets session state completely
+  getOrCreateDraft(state, 'dec-3').text = 'stale';
+  state.tasks = [{ id: 'task-1' }];
+  applyStructuredPayloadState(state, {
+    conversationId: null,
+    active: false,
+    effort: null,
+    items: [],
+    tasks: [],
+  });
+  assert.equal(state.conversationId, null);
+  assert.equal(state.drafts.size, 0);
+  assert.deepEqual(state.items, []);
+  assert.deepEqual(state.tasks, []);
+  assert.equal(state.active, false);
+  assert.equal(state.effort, null);
+
+  // Direct resetSessionScopedState check
+  getOrCreateDraft(state, 'dec-x').text = 'x';
+  state.highlightedId = 'dec-x';
+  resetSessionScopedState(state);
+  assert.equal(state.drafts.size, 0);
+  assert.equal(state.highlightedId, null);
+});
+
+test('inbox-state: buildRefreshToolArgs and buildActionToolArgs handle active/inactive/forceLatest properly', () => {
+  // active: true -> passes conversation_id
+  assert.deepEqual(
+    buildRefreshToolArgs({ active: true, conversationId: 'conv-123' }),
+    { conversation_id: 'conv-123' },
+  );
+
+  // active: false / null / forceLatest: true / missing conversationId -> omits conversation_id
+  assert.deepEqual(buildRefreshToolArgs({ active: false, conversationId: 'conv-123' }), {});
+  assert.deepEqual(buildRefreshToolArgs({ active: null, conversationId: 'conv-123' }), {});
+  assert.deepEqual(buildRefreshToolArgs({ active: true, conversationId: '' }), {});
+  assert.deepEqual(
+    buildRefreshToolArgs({ active: true, conversationId: 'conv-123' }, { forceLatest: true }),
+    {},
+  );
+  assert.deepEqual(buildRefreshToolArgs(null), {});
+
+  // buildActionToolArgs
+  assert.deepEqual(
+    buildActionToolArgs({ conversationId: 'conv-123' }, { id: 'dec-1', answer: 'ok' }),
+    { id: 'dec-1', answer: 'ok', conversation_id: 'conv-123' },
+  );
+  assert.deepEqual(
+    buildActionToolArgs({ conversationId: null }, { id: 'dec-1' }),
+    { id: 'dec-1' },
+  );
+});
+
+test('inbox-state: resolveEffectiveKind, getDraftAnswer, partitionDecisions, formatters', () => {
+  // resolveEffectiveKind
+  assert.equal(resolveEffectiveKind(null), 'freeform');
+  assert.equal(resolveEffectiveKind({ kind: 'single', options: [] }), 'freeform');
+  assert.equal(resolveEffectiveKind({ kind: 'multi', options: [] }), 'freeform');
+  assert.equal(resolveEffectiveKind({ kind: 'single', options: [{ key: '1', label: 'A' }] }), 'single');
+  assert.equal(resolveEffectiveKind({ kind: 'multi', options: [{ key: '1', label: 'A' }] }), 'multi');
+  assert.equal(resolveEffectiveKind({ kind: 'freeform', options: [{ key: '1', label: 'A' }] }), 'freeform');
+
+  // getDraftAnswer
+  const state = createInitialState();
+  const singleItem = { id: 'dec-s', kind: 'single', options: [{ key: 'opt1', label: 'Option 1' }] };
+  const multiItem = { id: 'dec-m', kind: 'multi', options: [{ key: 'a', label: 'A' }, { key: 'b', label: 'B' }] };
+  const freeItem = { id: 'dec-f', kind: 'freeform', options: [] };
+  const emptyOptsSingle = { id: 'dec-e', kind: 'single', options: [] };
+
+  assert.equal(getDraftAnswer(state, singleItem), null);
+  getOrCreateDraft(state, 'dec-s').single = 'opt1';
+  assert.equal(getDraftAnswer(state, singleItem), 'opt1');
+
+  assert.equal(getDraftAnswer(state, multiItem), null);
+  getOrCreateDraft(state, 'dec-m').multi.add('a');
+  getOrCreateDraft(state, 'dec-m').multi.add('b');
+  assert.deepEqual(getDraftAnswer(state, multiItem), ['a', 'b']);
+
+  getOrCreateDraft(state, 'dec-f').text = '   ';
+  assert.equal(getDraftAnswer(state, freeItem), null);
+  getOrCreateDraft(state, 'dec-f').text = '  Ship it  ';
+  assert.equal(getDraftAnswer(state, freeItem), 'Ship it');
+
+  getOrCreateDraft(state, 'dec-e').text = 'Fallback freeform';
+  assert.equal(getDraftAnswer(state, emptyOptsSingle), 'Fallback freeform');
+
+  // partitionDecisions
+  const parts = partitionDecisions([
+    null,
+    { id: 'dec-1', status: 'pending' },
+    { id: 'dec-2', status: 'answered' },
+    { id: 'dec-3', status: 'cleared' },
+    { id: 'dec-4', status: 'pending' },
+  ]);
+  assert.deepEqual(parts.pendingItems.map((i) => i.id), ['dec-1', 'dec-4']);
+  assert.deepEqual(parts.resolvedItems.map((i) => i.id), ['dec-2', 'dec-3']);
+  assert.deepEqual(partitionDecisions(null), { pendingItems: [], resolvedItems: [] });
+
+  // formatShortConversationId
+  assert.equal(formatShortConversationId('1234567890abcdef'), '12345678');
+  assert.equal(formatShortConversationId('short'), 'short');
+  assert.equal(formatShortConversationId('1234567890', 4), '1234');
+  assert.equal(formatShortConversationId('1234567890', 0), '1234567890');
+  assert.equal(formatShortConversationId('   '), null);
+  assert.equal(formatShortConversationId(null), null);
+
+  // formatReceiptAnswer
+  assert.equal(
+    formatReceiptAnswer(null, { answer: 'sqlite', answerLabel: 'SQLite DB' }, 'sqlite'),
+    'sqlite（SQLite DB）',
+  );
+  assert.equal(
+    formatReceiptAnswer(null, { answer: 'sqlite', answerLabel: 'sqlite' }, 'sqlite'),
+    'sqlite',
+  );
+  assert.equal(
+    formatReceiptAnswer(null, { answer: 'plain text' }, 'plain text'),
+    'plain text',
+  );
+  assert.equal(formatReceiptAnswer(null, null, ['mac', 'linux']), 'mac, linux');
+  assert.equal(formatReceiptAnswer(null, null, 'raw'), 'raw');
+});
+
+test('inbox-state: applyStructuredPayloadState syncs goal, focus, subagents, activeSessions, lastSyncAt and normalizes blanks', () => {
+  const state = createInitialState();
+  const subagentsPayload = [{ conversationId: 'sub-1', role: 'Tester', status: 'running' }];
+  const activeSessionsPayload = [{ conversationId: 'conv-1', effort: 'e1', goal: 'G1' }];
+
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-1',
+    goal: '  实现多会话目标展示  ',
+    goalSource: '  session  ',
+    currentFocus: '  正在跑单测  ',
+    subagents: subagentsPayload,
+    activeSessions: activeSessionsPayload,
+  });
+
+  assert.equal(state.goal, '实现多会话目标展示');
+  assert.equal(state.goalSource, 'session');
+  assert.equal(state.currentFocus, '正在跑单测');
+  assert.equal(state.hydratedMeta, true, 'receiving subagents array must set hydratedMeta = true');
+  assert.deepEqual(state.subagents, subagentsPayload);
+  assert.notStrictEqual(state.subagents, subagentsPayload);
+  assert.deepEqual(state.activeSessions, activeSessionsPayload);
+  assert.notStrictEqual(state.activeSessions, activeSessionsPayload);
+  assert.equal(typeof state.lastSyncAt, 'string');
+  assert.ok(Number.isFinite(Date.parse(state.lastSyncAt)), 'lastSyncAt must be a valid ISO timestamp');
+
+  // Blank strings normalize to null
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-1',
+    goal: '   ',
+    goalSource: '',
+    currentFocus: '\t\n',
+  });
+  assert.equal(state.goal, null);
+  assert.equal(state.goalSource, null);
+  assert.equal(state.currentFocus, null);
+});
+
+test('inbox-state: smart default tab switches to tasks when 0 pending with tasks/subagents, returns to pending on new pending, and respects userSelectedTab', () => {
+  // 1. 0 pending + tasks -> switches to 'tasks'
+  const s1 = createInitialState();
+  applyStructuredPayloadState(s1, {
+    conversationId: 'conv-smart-1',
+    items: [{ id: 'dec-1', status: 'answered', title: 'Done' }],
+    tasks: [{ id: 'task-1', status: 'in_progress', subject: 'Build' }],
+    subagents: [],
+  });
+  assert.equal(s1.activeTab, 'tasks');
+
+  // New pending arrives while !userSelectedTab -> switches back to 'pending'
+  applyStructuredPayloadState(s1, {
+    conversationId: 'conv-smart-1',
+    items: [
+      { id: 'dec-1', status: 'answered', title: 'Done' },
+      { id: 'dec-2', status: 'pending', title: 'Need approval' },
+    ],
+    tasks: [{ id: 'task-1', status: 'in_progress', subject: 'Build' }],
+  });
+  assert.equal(s1.activeTab, 'pending');
+
+  // 2. 0 pending + 0 tasks + subagents -> switches to 'tasks'
+  const s2 = createInitialState();
+  applyStructuredPayloadState(s2, {
+    conversationId: 'conv-smart-2',
+    items: [],
+    tasks: [],
+    subagents: [{ conversationId: 'sub-1', status: 'running', role: 'Worker' }],
+  });
+  assert.equal(s2.activeTab, 'tasks');
+
+  // 3. userSelectedTab === true prevents auto-override in both directions
+  const s3 = createInitialState();
+  s3.userSelectedTab = true;
+  s3.activeTab = 'resolved';
+  applyStructuredPayloadState(s3, {
+    conversationId: 'conv-smart-3',
+    items: [],
+    tasks: [{ id: 'task-1', status: 'pending' }],
+    subagents: [{ conversationId: 'sub-1', status: 'running' }],
+  });
+  assert.equal(s3.activeTab, 'resolved');
+
+  applyStructuredPayloadState(s3, {
+    conversationId: 'conv-smart-3',
+    items: [{ id: 'dec-9', status: 'pending', title: 'Urgent' }],
+  });
+  assert.equal(s3.activeTab, 'resolved');
+});
+
+test('inbox-state: cross-session switches clear goal/goalSource/currentFocus/subagents while preserving activeSessions', () => {
+  const state = createInitialState();
+  const activeSessions = [
+    { conversationId: 'conv-a', effort: 'eff-a', goal: 'Goal A' },
+    { conversationId: 'conv-b', effort: 'eff-b', goal: 'Goal B' },
+  ];
+
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-a',
+    active: true,
+    effort: 'eff-a',
+    goal: 'Goal A',
+    goalSource: 'session',
+    currentFocus: 'Focus A',
+    subagents: [{ conversationId: 'sub-a', status: 'running' }],
+    activeSessions,
+  });
+
+  // 1. Switch conv-a -> conv-b via applyStructuredPayloadState without new goal/subagents/activeSessions
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-b',
+    active: true,
+    effort: 'eff-b',
+  });
+  assert.equal(state.conversationId, 'conv-b');
+  assert.equal(state.goal, null);
+  assert.equal(state.goalSource, null);
+  assert.equal(state.currentFocus, null);
+  assert.deepEqual(state.subagents, []);
+  assert.deepEqual(state.activeSessions, activeSessions, 'activeSessions must be preserved across session switch');
+
+  // Populate conv-b metadata then switch via applyConversationInput
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-b',
+    goal: 'Goal B',
+    goalSource: 'anchor',
+    currentFocus: 'Focus B',
+    subagents: [{ conversationId: 'sub-b', status: 'reported' }],
+  });
+  applyConversationInput(state, 'conv-c');
+  assert.equal(state.conversationId, 'conv-c');
+  assert.equal(state.goal, null);
+  assert.equal(state.goalSource, null);
+  assert.equal(state.currentFocus, null);
+  assert.deepEqual(state.subagents, []);
+  assert.deepEqual(state.activeSessions, activeSessions);
+
+  // Populate conv-c metadata then reset via conversationId: null
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-c',
+    goal: 'Goal C',
+    goalSource: 'transcript',
+    currentFocus: 'Focus C',
+    subagents: [{ conversationId: 'sub-c', status: 'idle' }],
+  });
+  applyStructuredPayloadState(state, {
+    conversationId: null,
+    active: false,
+  });
+  assert.equal(state.conversationId, null);
+  assert.equal(state.goal, null);
+  assert.equal(state.goalSource, null);
+  assert.equal(state.currentFocus, null);
+  assert.deepEqual(state.subagents, []);
+  assert.deepEqual(state.activeSessions, activeSessions);
+});
+
+test('inbox-state: sortTasksForDisplay and sortSubagentsForDisplay perform immutable stable operational sorting', () => {
+  const rawTasks = [
+    { id: 't-comp-1', status: 'completed' },
+    { id: 't-pend-1', status: 'pending' },
+    { id: 't-blk-1', status: 'blocked' },
+    { id: 't-prog-1', status: 'in_progress' },
+    { id: 't-unk-1', status: 'archived' },
+    { id: 't-pend-2', status: 'pending' },
+    { id: 't-prog-2', status: 'in_progress' },
+    { id: 't-blk-2', status: 'blocked' },
+    { id: 't-comp-2', status: 'completed' },
+  ];
+  const originalTaskIds = rawTasks.map((t) => t.id);
+
+  const sortedTasks = sortTasksForDisplay(rawTasks);
+  assert.notStrictEqual(sortedTasks, rawTasks);
+  assert.deepEqual(rawTasks.map((t) => t.id), originalTaskIds, 'sortTasksForDisplay must not mutate input');
+  assert.deepEqual(
+    sortedTasks.map((t) => t.id),
+    ['t-prog-1', 't-prog-2', 't-blk-1', 't-blk-2', 't-pend-1', 't-pend-2', 't-comp-1', 't-comp-2', 't-unk-1'],
+  );
+  assert.deepEqual(sortTasksForDisplay(null), []);
+
+  const rawSubagents = [
+    { conversationId: 's-rep-1', status: 'reported' },
+    { conversationId: 's-idle-1', status: 'idle' },
+    { conversationId: 's-run-1', status: 'running' },
+    { conversationId: 's-unk-1', status: 'unknown' },
+    { conversationId: 's-rep-2', status: 'reported' },
+    { conversationId: 's-run-2', status: 'running' },
+    { conversationId: 's-idle-2', status: 'idle' },
+  ];
+  const originalSubIds = rawSubagents.map((s) => s.conversationId);
+
+  const sortedSubagents = sortSubagentsForDisplay(rawSubagents);
+  assert.notStrictEqual(sortedSubagents, rawSubagents);
+  assert.deepEqual(
+    rawSubagents.map((s) => s.conversationId),
+    originalSubIds,
+    'sortSubagentsForDisplay must not mutate input',
+  );
+  assert.deepEqual(
+    sortedSubagents.map((s) => s.conversationId),
+    ['s-run-1', 's-run-2', 's-idle-1', 's-idle-2', 's-rep-1', 's-rep-2', 's-unk-1'],
+  );
+  assert.deepEqual(sortSubagentsForDisplay(undefined), []);
+});
+
+test('inbox-state: computeDataSignature ignores key order and transient UI fields, reacts to core data changes', () => {
+  assert.equal(computeDataSignature(null), '');
+
+  const s1 = createInitialState();
+  s1.conversationId = 'conv-sig';
+  s1.active = true;
+  s1.effort = 'eff-sig';
+  s1.goal = '交付稳定签名';
+  s1.goalSource = 'session';
+  s1.currentFocus = '核对渲染';
+  s1.items = [{ id: 'dec-1', status: 'pending', title: 'T1' }];
+  s1.tasks = [{ id: 'task-1', status: 'in_progress', subject: 'S1' }];
+  s1.subagents = [{ conversationId: 'sub-1', status: 'running', role: 'Dev' }];
+  s1.activeSessions = [{ conversationId: 'conv-sig', effort: 'eff-sig', goal: '交付稳定签名' }];
+
+  const sigBase = computeDataSignature(s1);
+  assert.ok(sigBase.length > 0);
+
+  // Different object key ordering inside nested objects produces identical signature
+  const s2 = createInitialState();
+  s2.conversationId = 'conv-sig';
+  s2.active = true;
+  s2.effort = 'eff-sig';
+  s2.goal = '交付稳定签名';
+  s2.goalSource = 'session';
+  s2.currentFocus = '核对渲染';
+  s2.items = [{ title: 'T1', status: 'pending', id: 'dec-1' }];
+  s2.tasks = [{ subject: 'S1', id: 'task-1', status: 'in_progress' }];
+  s2.subagents = [{ role: 'Dev', conversationId: 'sub-1', status: 'running' }];
+  s2.activeSessions = [{ goal: '交付稳定签名', effort: 'eff-sig', conversationId: 'conv-sig' }];
+
+  // Transient UI state mutations must NOT change signature
+  s2.lastSyncAt = '2026-12-12T16:30:00.000Z';
+  s2.refreshing = true;
+  s2.autoRefresh = false;
+  s2.userSelectedTab = true;
+  s2.activeTab = 'tasks';
+  s2.drafts.set('dec-1', { single: 'opt1', multi: new Set(['opt1']), text: 'draft' });
+  s2.cardErrors.set('dec-1', 'temp error');
+  s2.busyIds.add('dec-1');
+  s2.confirmClearIds.add('dec-1');
+  s2.highlightedId = 'dec-1';
+  s2.toast = { type: 'info', text: 'synced' };
+
+  assert.equal(computeDataSignature(s2), sigBase);
+
+  // Core data mutations MUST change signature
+  const coreMutations = [
+    (s) => { s.conversationId = 'conv-other'; },
+    (s) => { s.active = false; },
+    (s) => { s.effort = 'eff-2'; },
+    (s) => { s.goal = '新目标'; },
+    (s) => { s.goalSource = 'anchor'; },
+    (s) => { s.currentFocus = '新焦点'; },
+    (s) => { s.items = [{ id: 'dec-1', status: 'answered', title: 'T1' }]; },
+    (s) => { s.tasks = [{ id: 'task-1', status: 'completed', subject: 'S1' }]; },
+    (s) => { s.subagents = [{ conversationId: 'sub-1', status: 'reported', role: 'Dev' }]; },
+    (s) => { s.activeSessions = []; },
+  ];
+
+  for (const mutate of coreMutations) {
+    const clone = {
+      ...s1,
+      items: [...s1.items],
+      tasks: [...s1.tasks],
+      subagents: [...s1.subagents],
+      activeSessions: [...s1.activeSessions],
+    };
+    mutate(clone);
+    assert.notEqual(computeDataSignature(clone), sigBase);
+  }
+});
+
+test('inbox-state: steps sync sets hydratedMeta, resets on session switches, triggers smart default tasks tab, and affects computeDataSignature', () => {
+  // 1. Syncing steps alone sets hydratedMeta = true and clones input array
+  const state = createInitialState();
+  const stepsPayload = [
+    { title: '步骤 1', status: 'done' },
+    { title: '步骤 2', status: 'in_progress' },
+  ];
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-steps-a',
+    items: [],
+    tasks: [],
+    subagents: [],
+    steps: stepsPayload,
+  });
+  assert.equal(state.hydratedMeta, true);
+  assert.deepEqual(state.steps, stepsPayload);
+  assert.notStrictEqual(state.steps, stepsPayload);
+  // 0 pending + 0 tasks + 0 subagents + steps.length > 0 -> smart default switches to 'tasks'
+  assert.equal(state.activeTab, 'tasks');
+
+  // Verify hydratedMeta = true when ONLY steps is provided (no active/tasks/subagents)
+  const stepsOnlyState = createInitialState();
+  assert.equal(stepsOnlyState.hydratedMeta, false);
+  applyStructuredPayloadState(stepsOnlyState, {
+    conversationId: 'conv-steps-only',
+    steps: [{ title: '仅步骤同步', status: 'pending' }],
+  });
+  assert.equal(stepsOnlyState.hydratedMeta, true);
+  assert.equal(stepsOnlyState.activeTab, 'tasks');
+
+  // 2. Cross-session switches reset steps = [] across all three transition paths
+  // 2a. applyStructuredPayloadState to conv-steps-b without steps
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-steps-b',
+    active: true,
+  });
+  assert.equal(state.conversationId, 'conv-steps-b');
+  assert.deepEqual(state.steps, []);
+
+  // 2b. Populate steps then switch via applyConversationInput
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-steps-b',
+    steps: [{ title: 'B 会话步骤', status: 'in_progress' }],
+  });
+  assert.equal(state.steps.length, 1);
+  applyConversationInput(state, 'conv-steps-c');
+  assert.equal(state.conversationId, 'conv-steps-c');
+  assert.deepEqual(state.steps, []);
+
+  // 2c. Populate steps then reset via conversationId: null
+  applyStructuredPayloadState(state, {
+    conversationId: 'conv-steps-c',
+    steps: [{ title: 'C 会话步骤', status: 'done' }],
+  });
+  assert.equal(state.steps.length, 1);
+  applyStructuredPayloadState(state, {
+    conversationId: null,
+    active: false,
+  });
+  assert.equal(state.conversationId, null);
+  assert.deepEqual(state.steps, []);
+
+  // 3. computeDataSignature ignores key order in steps and reacts to steps mutations
+  const sigState1 = createInitialState();
+  sigState1.conversationId = 'conv-sig-steps';
+  sigState1.steps = [{ title: '构建', status: 'in_progress' }];
+
+  const sigState2 = createInitialState();
+  sigState2.conversationId = 'conv-sig-steps';
+  sigState2.steps = [{ status: 'in_progress', title: '构建' }];
+
+  const sig1 = computeDataSignature(sigState1);
+  assert.equal(computeDataSignature(sigState2), sig1);
+
+  const sigStateChanged = createInitialState();
+  sigStateChanged.conversationId = 'conv-sig-steps';
+  sigStateChanged.steps = [{ title: '构建', status: 'done' }];
+  assert.notEqual(computeDataSignature(sigStateChanged), sig1);
+
+  const sigStateAdded = createInitialState();
+  sigStateAdded.conversationId = 'conv-sig-steps';
+  sigStateAdded.steps = [
+    { title: '构建', status: 'in_progress' },
+    { title: '测试', status: 'pending' },
+  ];
+  assert.notEqual(computeDataSignature(sigStateAdded), sig1);
+});
