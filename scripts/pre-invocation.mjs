@@ -48,14 +48,17 @@ if (!IS_MAIN) {
   await ensureDepsLoaded();
 }
 
-export function buildLeadRootReminder({ effort, pendingCount }) {
+export function buildLeadRootReminder({ effort, pendingCount, openPanelLink = null }) {
   const effortLabel = effort || 'default';
-  const base =
+  let message =
     `[Lead 模式已激活 | effort: ${effortLabel}] 当前为 Lead 根会话：请专注任务拆解、协调与验收，切勿直接改业务文件（仅可写 .scratch/、reports/ 与 artifact 目录，业务改动请通过 invoke_subagent 委派执行成员）。`;
   if (pendingCount > 0) {
-    return `${base} 待决策收件箱有 ${pendingCount} 条待拍板项，请优先提示用户拍板或调用 lead_decision_list 查看。`;
+    message += ` 待决策收件箱有 ${pendingCount} 条待拍板项，请优先提示用户拍板或调用 lead_decision_list 查看。`;
   }
-  return base;
+  if (typeof openPanelLink === 'string' && openPanelLink.trim()) {
+    message += ` 派发子代理、建任务或投决策后，在回复末尾单独一行附上 ${openPanelLink.trim()} 供用户一键打开侧边看板。`;
+  }
+  return message;
 }
 
 export function buildTeammateClosingSection({ effort }) {
@@ -96,9 +99,11 @@ export function evaluatePreInvocation(
 
   if (ctx.isLeadRoot) {
     const pendingCount = decisionsMod.pendingDecisionCount(ctx.currentId, effectiveDataDir);
+    const panel = stateMod.readRunningSidecarPanel(effectiveDataDir);
     const message = buildLeadRootReminder({
       effort: ctx.state?.effort,
       pendingCount,
+      openPanelLink: panel.running ? panel.link : null,
     });
     return {
       injectSteps: [

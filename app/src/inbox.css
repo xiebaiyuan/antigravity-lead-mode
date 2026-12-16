@@ -1200,6 +1200,32 @@ body {
   min-width: 0;
 }
 
+.subagent-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.btn-jump {
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  border-radius: 5px;
+  color: var(--color-text-info, var(--fb-text-info));
+  border-color: var(--color-border-info, var(--fb-border-info));
+  background: var(--color-background-info, var(--fb-bg-info));
+  white-space: nowrap;
+}
+
+.btn-jump:hover:not(:disabled) {
+  background: var(--color-background-info, var(--fb-bg-info));
+  border-color: var(--color-ring-primary, var(--fb-ring-primary));
+  color: var(--color-text-info, var(--fb-text-info));
+  opacity: 0.9;
+}
+
 .subagent-role {
   font-size: 12.5px;
   font-weight: 600;

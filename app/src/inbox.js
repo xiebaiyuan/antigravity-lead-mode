@@ -10,10 +10,12 @@ import {
   buildRefreshToolArgs,
   computeDataSignature,
   createInitialState,
+  detectThemeFromColor,
   formatReceiptAnswer,
   formatShortConversationId,
   getDraftAnswer,
   getOrCreateDraft,
+  mapSidecarCssVariables,
   partitionDecisions,
   resolveEffectiveKind,
   sortSubagentsForDisplay,
@@ -76,21 +78,143 @@ let toastHost = null;
 const confirmClearTimers = new Map(); // decisionId -> timeoutId
 const confirmClearUpdaters = new Map(); // decisionId -> () => void
 
-const app = new App(
-  { name: 'lead-decision-inbox', version: '1.0.0' },
-  {},
-  { autoResize: true },
-);
+const SIDECAR_THEME_KEYS = [
+  '--background',
+  '--card',
+  '--muted',
+  '--foreground',
+  '--secondary-foreground',
+  '--muted-foreground',
+  '--border',
+  '--primary',
+  '--font-family',
+  '--editor-font-family',
+];
+
+let app = null;
+let sidecarThemeBound = false;
+
+function isSidecarRuntime() {
+  return Boolean(
+    typeof window !== 'undefined' &&
+      window.sidecar &&
+      typeof window.sidecar.fetch === 'function',
+  );
+}
 
 function hasMessageCapability() {
-  return Boolean(app.getHostCapabilities()?.message);
+  return Boolean(app?.getHostCapabilities()?.message);
 }
 
 function hasServerToolsCapability() {
-  if (!state.connected) return false;
+  if (!app || !state.connected) return false;
   const caps = app.getHostCapabilities();
   if (!caps) return false;
   return caps.serverTools !== undefined ? Boolean(caps.serverTools) : true;
+}
+
+function canCallBackendTools() {
+  if (isSidecarRuntime()) {
+    return Boolean(state.connected);
+  }
+  return hasServerToolsCapability();
+}
+
+function canSendChatMessage() {
+  if (isSidecarRuntime()) {
+    return Boolean(
+      window.sidecar?.agent && typeof window.sidecar.agent.sendMessage === 'function',
+    );
+  }
+  return hasMessageCapability();
+}
+
+function canJumpToConversation() {
+  return Boolean(
+    isSidecarRuntime() &&
+      window.sidecar?.ui &&
+      typeof window.sidecar.ui.toggleConversation === 'function',
+  );
+}
+
+async function callBackendTool(name, args = {}) {
+  if (isSidecarRuntime()) {
+    const res = await window.sidecar.fetch('/api/tool', {
+      method: 'POST',
+      body: JSON.stringify({ name, arguments: args }),
+    });
+
+    let bodyText = '';
+    try {
+      bodyText = await res.text();
+    } catch {
+      bodyText = '';
+    }
+
+    let parsed = null;
+    if (bodyText) {
+      try {
+        parsed = JSON.parse(bodyText);
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (!res.ok) {
+      const errMsg =
+        (parsed && typeof parsed.error === 'string' && parsed.error.trim()) ||
+        (parsed && typeof parsed.message === 'string' && parsed.message.trim()) ||
+        (parsed && extractResultError(parsed, '')) ||
+        (bodyText && bodyText.trim().slice(0, 200)) ||
+        `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`;
+      throw new Error(errMsg);
+    }
+
+    if (!parsed || typeof parsed !== 'object') {
+      throw new Error(`服务端返回无效响应（HTTP ${res.status}）`);
+    }
+    return parsed;
+  }
+
+  if (!app) {
+    throw new Error('MCP App 宿主尚未初始化');
+  }
+  return app.callServerTool({ name, arguments: args });
+}
+
+async function sendChatMessage(text, convId) {
+  if (isSidecarRuntime()) {
+    const targetConvId = convId || window.sidecar?.conversationId || undefined;
+    try {
+      const res = await window.sidecar.agent.sendMessage(text, targetConvId);
+      if (res && typeof res === 'object' && (res.isError || res.error)) {
+        return {
+          isError: true,
+          error: typeof res.error === 'string' ? res.error : undefined,
+        };
+      }
+      return res || {};
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      let cleanMsg = rawMsg;
+      if (rawMsg && rawMsg.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(rawMsg);
+          if (typeof parsed?.error === 'string' && parsed.error.trim()) {
+            cleanMsg = parsed.error.trim();
+          }
+        } catch {
+          // Keep original error message
+        }
+      }
+      throw new Error(cleanMsg);
+    }
+  }
+
+  return app.sendMessage({
+    role: 'user',
+    content: [{ type: 'text', text }],
+  });
 }
 
 const hostStyles = {
@@ -106,6 +230,79 @@ function applyHostContext(ctx) {
   if (ctx.styles?.variables) {
     hostStyles.applyHostStyleVariables(ctx.styles.variables);
   }
+}
+
+function syncSidecarBodyStyles() {
+  if (!document.body) return;
+  document.body.style.background = '';
+  document.body.style.color = '';
+  document.body.style.fontFamily = '';
+}
+
+function applySidecarThemeVars(rawVars) {
+  if (!rawVars || typeof rawVars !== 'object') return;
+  const mapped = mapSidecarCssVariables(rawVars);
+  const rootStyle = document.documentElement.style;
+  for (const [key, value] of Object.entries(mapped)) {
+    rootStyle.setProperty(key, value);
+  }
+
+  const rawBg = typeof rawVars['--background'] === 'string' ? rawVars['--background'].trim() : '';
+  let detectedTheme = detectThemeFromColor(rawBg);
+  if (!detectedTheme && rawBg && typeof getComputedStyle === 'function' && document.documentElement) {
+    const probe = document.createElement('span');
+    probe.style.position = 'absolute';
+    probe.style.visibility = 'hidden';
+    probe.style.color = rawBg;
+    document.documentElement.appendChild(probe);
+    const resolved = getComputedStyle(probe).color;
+    probe.remove();
+    detectedTheme = detectThemeFromColor(resolved);
+  }
+  if (detectedTheme) {
+    document.documentElement.dataset.theme = detectedTheme;
+    rootStyle.colorScheme = detectedTheme;
+  }
+}
+
+function readComputedSidecarVars() {
+  if (typeof getComputedStyle !== 'function' || !document.documentElement) return {};
+  const computed = getComputedStyle(document.documentElement);
+  const vars = {};
+  for (const key of SIDECAR_THEME_KEYS) {
+    const val = computed.getPropertyValue(key)?.trim();
+    if (val) {
+      vars[key] = val;
+    }
+  }
+  return vars;
+}
+
+function setupSidecarThemeSync() {
+  if (sidecarThemeBound) return;
+  sidecarThemeBound = true;
+
+  syncSidecarBodyStyles();
+  applySidecarThemeVars(readComputedSidecarVars());
+
+  if (document.readyState === 'loading') {
+    document.addEventListener(
+      'DOMContentLoaded',
+      () => {
+        syncSidecarBodyStyles();
+        applySidecarThemeVars(readComputedSidecarVars());
+      },
+      { once: true },
+    );
+  }
+
+  window.addEventListener('message', (event) => {
+    if (event?.data?.type !== 'theme-change') return;
+    const cssVars = event.data?.payload?.cssVariables;
+    if (cssVars && typeof cssVars === 'object') {
+      applySidecarThemeVars(cssVars);
+    }
+  });
 }
 
 function ensureHosts() {
@@ -251,21 +448,24 @@ function isUserEditingControl() {
 }
 
 async function silentSyncFromServer() {
-  if (!state.connected || !state.autoRefresh || state.active !== true) return;
+  const sidecarMode = isSidecarRuntime();
+  if (!state.connected || !state.autoRefresh) return;
+  if (!sidecarMode && state.active !== true) return;
   if (document.hidden || state.refreshing || silentSyncInFlight) return;
-  if (!hasServerToolsCapability()) return;
+  if (!canCallBackendTools()) return;
   if (isUserEditingControl()) return;
 
   silentSyncInFlight = true;
   const reqSeq = refreshRequestSeq;
   const targetConvId = state.conversationId;
+  const wasWithoutData = !state.hasData;
   const beforeSig = computeDataSignature(state);
 
   try {
-    const result = await app.callServerTool({
-      name: 'lead_decision_list',
-      arguments: buildRefreshToolArgs(state),
-    });
+    const result = await callBackendTool(
+      'lead_decision_list',
+      buildRefreshToolArgs(state, { preserveInactiveConversation: sidecarMode }),
+    );
 
     if (reqSeq !== refreshRequestSeq) return;
     if (state.conversationId !== targetConvId) return;
@@ -274,7 +474,7 @@ async function silentSyncFromServer() {
     if (!result?.isError && result?.structuredContent) {
       applyStructuredPayload(result.structuredContent);
       const afterSig = computeDataSignature(state);
-      if (afterSig !== beforeSig) {
+      if (afterSig !== beforeSig || wasWithoutData) {
         render();
       }
     }
@@ -294,7 +494,7 @@ function startAutoRefreshLoop() {
   if (!visibilityListenerBound) {
     visibilityListenerBound = true;
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && state.autoRefresh && state.active === true) {
+      if (!document.hidden && state.autoRefresh && (state.active === true || isSidecarRuntime())) {
         silentSyncFromServer();
       }
     });
@@ -316,7 +516,7 @@ async function refreshFromServer({
   forceLatest = false,
   conversationId = null,
 } = {}) {
-  if (!hasServerToolsCapability()) {
+  if (!canCallBackendTools()) {
     if (!silent) {
       showToast('当前宿主未开放 serverTools 能力，无法主动刷新。', 'warning');
     }
@@ -340,14 +540,11 @@ async function refreshFromServer({
     : buildRefreshToolArgs(state, { forceLatest });
 
   try {
-    const result = await app.callServerTool({
-      name: 'lead_decision_list',
-      arguments: toolArgs,
-    });
+    const result = await callBackendTool('lead_decision_list', toolArgs);
     if (reqSeq !== refreshRequestSeq) return;
 
     if (result?.isError) {
-      if (!silent) {
+      if (!silent || !state.hasData) {
         state.globalError = extractResultError(result, '刷新决策箱失败');
       }
     } else if (result?.structuredContent) {
@@ -360,10 +557,12 @@ async function refreshFromServer({
           'info',
         );
       }
+    } else if (!state.hasData) {
+      state.globalError = '服务端未返回有效状态数据，请点击刷新重试。';
     }
   } catch (err) {
     if (reqSeq !== refreshRequestSeq) return;
-    if (!silent) {
+    if (!silent || !state.hasData) {
       state.globalError = `刷新失败：${err instanceof Error ? err.message : String(err)}`;
     }
   } finally {
@@ -383,7 +582,7 @@ async function handleSubmitDecision(item) {
     render();
     return;
   }
-  if (!hasServerToolsCapability()) {
+  if (!canCallBackendTools()) {
     state.cardErrors.set(item.id, '当前宿主不支持调用服务端工具（serverTools）。');
     render();
     return;
@@ -395,13 +594,13 @@ async function handleSubmitDecision(item) {
   render();
 
   try {
-    const result = await app.callServerTool({
-      name: 'lead_decision_answer',
-      arguments: buildActionToolArgs(state, {
+    const result = await callBackendTool(
+      'lead_decision_answer',
+      buildActionToolArgs(state, {
         id: item.id,
         answer: answerPayload,
       }),
-    });
+    );
 
     if (result?.isError) {
       state.cardErrors.set(item.id, extractResultError(result, '提交拍板失败'));
@@ -419,20 +618,21 @@ async function handleSubmitDecision(item) {
     }
 
     const answerDisplay = formatReceiptAnswer(item, resolvedItem, answerPayload);
-    if (hasMessageCapability()) {
+    if (canSendChatMessage()) {
       const receiptText = `[决策回执 ${item.id}] ${item.title}\n用户拍板：${answerDisplay}`;
       try {
-        const msgRes = await app.sendMessage({
-          role: 'user',
-          content: [{ type: 'text', text: receiptText }],
-        });
+        const msgRes = await sendChatMessage(receiptText, state.conversationId);
         if (msgRes?.isError) {
           showToast(`已保存拍板（${item.id}），但回执发送被宿主拒绝，请在对话中告知 Lead。`, 'warning');
         } else {
           showToast(`已拍板并通知 Lead（${item.id}）。`, 'success');
         }
-      } catch {
-        showToast(`已保存拍板（${item.id}），回执发送未完成，请在对话中确认。`, 'warning');
+      } catch (msgErr) {
+        const detail =
+          isSidecarRuntime() && msgErr instanceof Error && msgErr.message
+            ? `（${msgErr.message.slice(0, 60)}）`
+            : '';
+        showToast(`已保存拍板（${item.id}），回执发送未完成${detail}，请在对话中确认。`, 'warning');
       }
     } else {
       showToast(`已保存拍板结果（${item.id}），当前视图无对话通道，无需发消息。`, 'success');
@@ -450,7 +650,7 @@ async function handleSubmitDecision(item) {
 
 async function handleClearDecision(item) {
   if (state.busyIds.has(item.id)) return;
-  if (!hasServerToolsCapability()) {
+  if (!canCallBackendTools()) {
     state.cardErrors.set(item.id, '当前宿主不支持调用服务端工具（serverTools）。');
     render();
     return;
@@ -462,13 +662,13 @@ async function handleClearDecision(item) {
   render();
 
   try {
-    const result = await app.callServerTool({
-      name: 'lead_decision_clear',
-      arguments: buildActionToolArgs(state, {
+    const result = await callBackendTool(
+      'lead_decision_clear',
+      buildActionToolArgs(state, {
         id: item.id,
         reason: '由决策箱面板清理',
       }),
-    });
+    );
 
     if (result?.isError) {
       state.cardErrors.set(item.id, extractResultError(result, '清理决策项失败'));
@@ -541,7 +741,7 @@ function createRefreshIcon(spinning) {
 }
 
 function createEmptyRefreshButton() {
-  if (!hasServerToolsCapability()) return null;
+  if (!canCallBackendTools()) return null;
   const label = state.refreshing
     ? '刷新中…'
     : state.active === false
@@ -560,6 +760,17 @@ function createEmptyRefreshButton() {
       onClick: () => refreshFromServer({ silent: false }),
     },
     [createRefreshIcon(state.refreshing), label],
+  );
+}
+
+function getOtherActiveSessions() {
+  if (!Array.isArray(state.activeSessions)) return [];
+  return state.activeSessions.filter(
+    (s) =>
+      s &&
+      typeof s.conversationId === 'string' &&
+      s.conversationId.trim() &&
+      s.conversationId.trim() !== state.conversationId,
   );
 }
 
@@ -595,14 +806,16 @@ function renderTopbar(pendingCount) {
     ? state.activeSessions.filter((s) => s && typeof s.conversationId === 'string' && s.conversationId.trim())
     : [];
   const shortConvId = formatShortConversationId(state.conversationId, 8);
+  const hasCurrentInSessions = sessions.some((s) => s.conversationId === state.conversationId);
+  const showSessionSwitcher =
+    sessions.length > 1 || (sessions.length === 1 && !hasCurrentInSessions);
 
-  if (sessions.length > 1) {
-    const hasCurrentInSessions = sessions.some((s) => s.conversationId === state.conversationId);
+  if (showSessionSwitcher) {
     const select = el('select', {
       className: 'session-select',
       'aria-label': '切换活跃 Lead 会话',
       title: '切换活跃 Lead 会话',
-      disabled: state.refreshing || !hasServerToolsCapability(),
+      disabled: state.refreshing || !canCallBackendTools(),
     });
 
     if (!hasCurrentInSessions) {
@@ -695,7 +908,7 @@ function renderTopbar(pendingCount) {
     {
       type: 'button',
       className: 'btn btn-compact',
-      disabled: state.refreshing || !hasServerToolsCapability(),
+      disabled: state.refreshing || !canCallBackendTools(),
       title:
         state.active === false
           ? '当前会话未激活，点击将自动定位最新活跃 Lead 会话并刷新'
@@ -943,7 +1156,7 @@ function renderPendingCard(item) {
   const draft = getOrCreateDraft(state, item.id);
   const busy = state.busyIds.has(item.id);
   const errMsg = state.cardErrors.get(item.id);
-  const canMsg = hasMessageCapability();
+  const canMsg = canSendChatMessage();
   const canSubmit = !busy && Boolean(getDraftAnswer(state, item));
 
   const card = el('article', {
@@ -1183,11 +1396,43 @@ function renderPendingTab(pendingItems) {
   if (state.loading && !state.hasData) {
     return el('div', { className: 'empty-state' }, [
       el('p', { className: 'empty-title', textContent: '正在加载决策箱…' }),
-      el('p', { className: 'empty-desc', textContent: '等待宿主传入初始数据或完成握手同步。' }),
+      el('p', {
+        className: 'empty-desc',
+        textContent: isSidecarRuntime()
+          ? '正在从本地控制面同步当前会话的任务与决策状态。'
+          : '等待宿主传入初始数据或完成握手同步。',
+      }),
+    ]);
+  }
+
+  if (!state.hasData && state.globalError) {
+    return el('div', { className: 'empty-state' }, [
+      el('p', { className: 'empty-title', textContent: '暂未获取到决策箱数据' }),
+      el('p', {
+        className: 'empty-desc',
+        textContent: '请检查上方错误信息，或点击下方按钮重新拉取最新状态。',
+      }),
+      createEmptyRefreshButton(),
     ]);
   }
 
   if (pendingItems.length === 0) {
+    const otherSessions = getOtherActiveSessions();
+    const hasTasksOrMembers =
+      (Array.isArray(state.tasks) && state.tasks.length > 0) ||
+      (Array.isArray(state.subagents) && state.subagents.length > 0) ||
+      (Array.isArray(state.steps) && state.steps.length > 0);
+    if (state.active === false && !hasTasksOrMembers && otherSessions.length > 0) {
+      return el('div', { className: 'empty-state' }, [
+        el('p', { className: 'empty-title', textContent: '当前会话未开启 Lead 模式' }),
+        el('p', {
+          className: 'empty-desc',
+          textContent: `检测到 ${otherSessions.length} 个其他活跃 Lead 会话，可从顶部切换其他活跃会话，或点击下方按钮直接定位最新活跃会话。`,
+        }),
+        createEmptyRefreshButton(),
+      ]);
+    }
+
     return el('div', { className: 'empty-state' }, [
       el('p', { className: 'empty-title', textContent: '当前没有待拍板的决策项' }),
       el('p', { className: 'empty-desc' }, [
@@ -1241,7 +1486,11 @@ function renderSubagentCard(sub) {
   };
   const isRunning = sub?.status === 'running';
   const roleName = sub?.role || sub?.typeName || '子代理';
-  const shortId = formatShortConversationId(sub?.conversationId, 8);
+  const subConvId =
+    typeof sub?.conversationId === 'string' && sub.conversationId.trim()
+      ? sub.conversationId.trim()
+      : null;
+  const shortId = formatShortConversationId(subConvId, 8);
   const timeText = formatTime(sub?.lastActivityAt || sub?.reportedAt || sub?.startedAt);
 
   const statusBadge = statusInfo.pulsing
@@ -1258,16 +1507,44 @@ function renderSubagentCard(sub) {
     shortId
       ? el('span', {
           className: 'id-chip',
-          title: `子代理会话 ID: ${sub.conversationId}`,
+          title: `子代理会话 ID: ${subConvId}`,
           textContent: `#${shortId}`,
         })
       : null,
   ]);
 
-  const head = el('div', { className: 'subagent-head' }, [
-    headLeft,
-    timeText ? el('span', { className: 'meta-time', textContent: timeText }) : null,
-  ]);
+  const jumpBtn =
+    canJumpToConversation() && subConvId
+      ? el('button', {
+          type: 'button',
+          className: 'btn btn-jump',
+          title: `在主界面打开子代理会话 #${shortId || subConvId}`,
+          'aria-label': `打开子代理 ${roleName} 的会话`,
+          textContent: '打开会话 ↗',
+          onClick: () => {
+            try {
+              window.sidecar.ui.toggleConversation(subConvId);
+            } catch (err) {
+              showToast(
+                `打开子代理会话失败：${err instanceof Error ? err.message : String(err)}`,
+                'warning',
+              );
+            }
+          },
+        })
+      : null;
+
+  const headRight =
+    jumpBtn
+      ? el('div', { className: 'subagent-head-right' }, [
+          timeText ? el('span', { className: 'meta-time', textContent: timeText }) : null,
+          jumpBtn,
+        ])
+      : timeText
+        ? el('span', { className: 'meta-time', textContent: timeText })
+        : null;
+
+  const head = el('div', { className: 'subagent-head' }, [headLeft, headRight]);
 
   const children = [head];
   const summaryText = typeof sub?.lastSummary === 'string' ? sub.lastSummary.trim() : '';
@@ -1390,6 +1667,17 @@ function renderTasksTab(tasks, subagents, steps) {
   const stepList = Array.isArray(steps) ? steps : [];
 
   if (taskList.length === 0 && subagentList.length === 0 && stepList.length === 0) {
+    const otherSessions = getOtherActiveSessions();
+    if (state.active === false && otherSessions.length > 0) {
+      return el('div', { className: 'empty-state' }, [
+        el('p', { className: 'empty-title', textContent: '当前会话未开启 Lead 模式' }),
+        el('p', {
+          className: 'empty-desc',
+          textContent: `检测到 ${otherSessions.length} 个其他活跃 Lead 会话，可从顶部切换其他活跃会话，或点击下方按钮直接定位最新活跃会话。`,
+        }),
+        createEmptyRefreshButton(),
+      ]);
+    }
     return el('div', { className: 'empty-state' }, [
       el('p', { className: 'empty-title', textContent: '共享任务板与子代理列表为空' }),
       el('p', { className: 'empty-desc' }, [
@@ -1597,55 +1885,86 @@ function render() {
 }
 
 /* Register MCP App lifecycle handlers BEFORE connect() */
-app.ontoolinput = ({ arguments: args } = {}) => {
-  if (args && typeof args.conversation_id === 'string' && args.conversation_id.trim()) {
-    applyConversationInput(state, args.conversation_id);
-    syncConfirmClearTimers();
-  }
-  if (!state.hasData) {
-    state.loading = true;
-    render();
-  }
-};
-
-app.ontoolresult = (result) => {
-  if (result?.isError) {
-    state.loading = false;
-    state.globalError = extractResultError(result, '工具执行失败');
-    render();
-    return;
-  }
-  if (result?.structuredContent) {
-    applyStructuredPayload(result.structuredContent);
-    render();
-    // If initial payload came from lead_decision_post (without active/tasks), hydrate metadata silently
-    if (!state.hydratedMeta && state.connected && hasServerToolsCapability()) {
-      refreshFromServer({ silent: true });
+function bindMcpAppHandlers(mcpApp) {
+  mcpApp.ontoolinput = ({ arguments: args } = {}) => {
+    if (args && typeof args.conversation_id === 'string' && args.conversation_id.trim()) {
+      applyConversationInput(state, args.conversation_id);
+      syncConfirmClearTimers();
     }
-  } else {
+    if (!state.hasData) {
+      state.loading = true;
+      render();
+    }
+  };
+
+  mcpApp.ontoolresult = (result) => {
+    if (result?.isError) {
+      state.loading = false;
+      state.globalError = extractResultError(result, '工具执行失败');
+      render();
+      return;
+    }
+    if (result?.structuredContent) {
+      applyStructuredPayload(result.structuredContent);
+      render();
+      // If initial payload came from lead_decision_post (without active/tasks), hydrate metadata silently
+      if (!state.hydratedMeta && state.connected && canCallBackendTools()) {
+        refreshFromServer({ silent: true });
+      }
+    } else {
+      state.loading = false;
+      render();
+    }
+  };
+
+  mcpApp.ontoolcancelled = ({ reason } = {}) => {
+    const wasBusy = state.loading || state.refreshing;
     state.loading = false;
-    render();
-  }
-};
+    state.refreshing = false;
+    if (wasBusy) {
+      render();
+    }
+    if (reason) {
+      showToast(`工具调用已取消：${reason}`, 'warning');
+    }
+  };
 
-app.ontoolcancelled = ({ reason } = {}) => {
-  const wasBusy = state.loading || state.refreshing;
-  state.loading = false;
-  state.refreshing = false;
-  if (wasBusy) {
-    render();
-  }
-  if (reason) {
-    showToast(`工具调用已取消：${reason}`, 'warning');
-  }
-};
+  mcpApp.onhostcontextchanged = (ctx) => {
+    applyHostContext(ctx);
+  };
+}
 
-app.onhostcontextchanged = (ctx) => {
-  applyHostContext(ctx);
-};
+async function initSidecar() {
+  state.connected = true;
+  state.loading = true;
+  setupSidecarThemeSync();
 
-async function init() {
+  const initialConvId =
+    typeof window.sidecar?.conversationId === 'string' && window.sidecar.conversationId.trim()
+      ? window.sidecar.conversationId.trim()
+      : null;
+  if (initialConvId) {
+    applyConversationInput(state, initialConvId);
+  }
+
   render();
+
+  await refreshFromServer({
+    silent: true,
+    conversationId: initialConvId,
+  });
+
+  startAutoRefreshLoop();
+}
+
+async function initMcpApp() {
+  render();
+  app = new App(
+    { name: 'lead-decision-inbox', version: '1.0.0' },
+    {},
+    { autoResize: true },
+  );
+  bindMcpAppHandlers(app);
   try {
     await app.connect();
     state.connected = true;
@@ -1655,13 +1974,21 @@ async function init() {
     render();
 
     // If lead_decision_post arrived before connect finished without tasks/active metadata, hydrate now
-    if (state.hasData && !state.hydratedMeta && hasServerToolsCapability()) {
+    if (state.hasData && !state.hydratedMeta && canCallBackendTools()) {
       refreshFromServer({ silent: true });
     }
   } catch (err) {
     state.loading = false;
     state.globalError = `无法连接到 MCP App 宿主：${err instanceof Error ? err.message : String(err)}`;
     render();
+  }
+}
+
+async function init() {
+  if (isSidecarRuntime()) {
+    await initSidecar();
+  } else {
+    await initMcpApp();
   }
 }
 

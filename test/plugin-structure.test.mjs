@@ -178,3 +178,31 @@ test('plugin-structure: app/inbox.html exists, < 10 MiB, no localStorage/session
   assert.equal(/\bsessionStorage\b/.test(html), false, 'app/inbox.html must not use sessionStorage');
   assert.equal(/<script\b[^>]*\bsrc\s*=/i.test(html), false, 'app/inbox.html must not load external scripts');
 });
+
+test('plugin-structure: sidecars/lead_panel/sidecar.json is valid and entrypoint script exists and is executable on POSIX', () => {
+  const sidecarDir = path.join(PLUGIN_ROOT, 'sidecars', 'lead_panel');
+  const manifestPath = path.join(sidecarDir, 'sidecar.json');
+  assert.ok(fs.existsSync(manifestPath), 'sidecars/lead_panel/sidecar.json must exist');
+
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  assert.equal(manifest.command, 'node');
+  assert.ok(Array.isArray(manifest.args) && manifest.args.length >= 1);
+  assert.equal(manifest.has_web_ui, true);
+  assert.equal(manifest.agent_permissions?.allows_user_interactions, true);
+
+  const views = manifest.ui_config?.views;
+  assert.ok(Array.isArray(views) && views.length >= 1, 'ui_config.views must be a non-empty array');
+  const auxView = views.find((v) => v?.entrypoint === 'SIDECAR_UI_ENTRYPOINT_AUX_PANE');
+  assert.ok(auxView, 'ui_config.views must declare SIDECAR_UI_ENTRYPOINT_AUX_PANE entrypoint');
+  assert.equal(auxView.path, '/');
+
+  const scriptPath = path.resolve(sidecarDir, manifest.args[0]);
+  assert.ok(fs.existsSync(scriptPath), `sidecar entrypoint script does not exist: ${scriptPath}`);
+  if (process.platform !== 'win32') {
+    const mode = fs.statSync(scriptPath).mode;
+    assert.ok(
+      (mode & 0o111) !== 0,
+      `expected sidecars/lead_panel/${manifest.args[0]} to have executable permission bit set (mode=0o${(mode & 0o777).toString(8)})`,
+    );
+  }
+});

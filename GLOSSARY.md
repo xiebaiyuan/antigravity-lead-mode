@@ -1,6 +1,6 @@
 # antigravity-lead-mode
 
-为 Antigravity 打造的原生 Lead 工作法插件：提供精简会话触发规则（`rules/AGENTS.md`）、两套核心技能（`lead-mode` 与 `team-digest`）、MCP 控制面工具组（会话激活、带 `write_scope` 冲突检测的共享任务板、配侧边栏「Lead 决策箱」MCP App 的非阻塞待决策收件箱、只读活动观测）以及 `PreToolUse` 防误写守卫。它规范的是「一个人怎么带队拆活、隔离执行与独立验收」。
+为 Antigravity 打造的原生 Lead 工作法插件：提供精简会话触发规则（`rules/AGENTS.md`）、两套核心技能（`lead-mode` 与 `team-digest`）、MCP 控制面工具组（会话激活、带 `write_scope` 冲突检测的共享任务板、配侧边栏「Lead 决策箱」MCP App 的非阻塞待决策收件箱、只读活动观测）、原生 Sidecar 侧边看板（`Lead 看板`）以及 `PreToolUse` 防误写守卫。它规范的是「一个人怎么带队拆活、隔离执行与独立验收」。
 
 ## 用词
 
@@ -145,6 +145,7 @@ Antigravity 子代理原生提供的工作区隔离模式，通过 `invoke_subag
 
 **Lead 决策箱（待决策收件箱）**:
 本插件 MCP 工具 `lead_decision_post` / `lead_decision_list` / `lead_decision_answer` / `lead_decision_clear` 维护的非阻塞待拍板收件箱，配合侧边栏 MCP App「Lead 决策箱」供用户异步批复（决策编号 `dec-1`、`dec-2`…）；侧边栏面板除待拍板项外，还同步展示当前目标与焦点、共享任务板、原生步骤进度（`update_steps`）及实时子代理状态。
+同时提供原生 Sidecar 侧边看板（**Lead 看板**，`sidecars/lead_panel/`），复用同一份单文件前端并支持点击子代理卡片直跳对应会话；确认 Sidecar 存活时，控制面工具返回对话内一键入口链接 `[打开 Lead 看板](sidecar://antigravity-lead-mode/lead_panel/)`，未开启时自动回退至 `lead_decision_list` MCP App。
 只收不阻塞其余并行主线的局部承重取舍；阻塞全局方向或不可逆高风险决策仍停派当场请示。
 别叫成：遗留清单、工单系统
 

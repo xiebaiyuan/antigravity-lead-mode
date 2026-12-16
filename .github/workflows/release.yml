@@ -102,7 +102,7 @@ jobs:
             cp -p "${f}" "${PKG_DIR}/${f}"
           done
 
-          for d in assets lib rules scripts skills; do
+          for d in assets lib rules scripts sidecars skills; do
             cp -R "${d}" "${PKG_DIR}/${d}"
           done
 
@@ -134,7 +134,7 @@ jobs:
           SMOKE_DATA="${SMOKE_DIR}/data" \
           node --input-type=module -e '
           import assert from "node:assert/strict";
-          import { execFileSync } from "node:child_process";
+          import { execFileSync, spawn } from "node:child_process";
           import fs from "node:fs";
           import path from "node:path";
 
@@ -222,6 +222,124 @@ jobs:
           );
           assert.equal(content.text.includes("UI 占位页"), false, "resources/read returned fallback placeholder page");
           assert.equal(content.text.includes("未找到 app/inbox.html"), false, "resources/read returned fallback placeholder text");
+
+          const sidecarManifestPath = path.join(pkgDir, "sidecars", "lead_panel", "sidecar.json");
+          const sidecarMainPath = path.join(pkgDir, "sidecars", "lead_panel", "main.mjs");
+          assert.ok(fs.existsSync(sidecarManifestPath), `Missing packaged sidecar.json: ${sidecarManifestPath}`);
+          assert.ok(fs.existsSync(sidecarMainPath), `Missing packaged sidecar main.mjs: ${sidecarMainPath}`);
+
+          const sidecarDataDir = path.join(process.env.SMOKE_DATA, "sidecar-data");
+          const sidecarAppDataDir = path.join(process.env.SMOKE_DATA, "sidecar-app-data");
+          fs.mkdirSync(sidecarDataDir, { recursive: true });
+          fs.mkdirSync(sidecarAppDataDir, { recursive: true });
+
+          const sidecarToken = "release-smoke-token";
+          const sidecarChild = spawn(process.execPath, [sidecarMainPath], {
+            cwd: path.dirname(sidecarMainPath),
+            env: {
+              ...process.env,
+              LEAD_MODE_DATA_DIR: sidecarDataDir,
+              ANTIGRAVITY_APP_DATA_DIR: sidecarAppDataDir,
+              PLUGIN_ROOT: pkgDir,
+              ANTIGRAVITY_SIDECAR_WEB_PORT: "0",
+              ANTIGRAVITY_SIDECAR_UI_TOKEN: sidecarToken,
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+
+          try {
+            let stdout = "";
+            let stderr = "";
+            sidecarChild.stdout.setEncoding("utf8");
+            sidecarChild.stderr.setEncoding("utf8");
+            sidecarChild.stderr.on("data", (chunk) => {
+              stderr += chunk;
+            });
+
+            const listenPort = await new Promise((resolve, reject) => {
+              const timer = setTimeout(() => {
+                reject(new Error(`Timeout waiting for sidecar startup (stdout=${stdout}, stderr=${stderr})`));
+              }, 8000);
+              const onExit = (code, signal) => {
+                clearTimeout(timer);
+                reject(new Error(`Sidecar exited early (code=${code}, signal=${signal}, stderr=${stderr})`));
+              };
+              sidecarChild.once("exit", onExit);
+              sidecarChild.stdout.on("data", (chunk) => {
+                stdout += chunk;
+                const match = stdout.match(/\[lead-panel-sidecar\] listening on 127\.0\.0\.1:(\d+)/);
+                if (match) {
+                  clearTimeout(timer);
+                  sidecarChild.removeListener("exit", onExit);
+                  resolve(Number(match[1]));
+                }
+              });
+            });
+
+            assert.ok(listenPort > 0, `Invalid sidecar listen port: ${listenPort}`);
+            const sidecarUrl = `http://127.0.0.1:${listenPort}`;
+
+            const healthRes = await fetch(`${sidecarUrl}/healthz`, { signal: AbortSignal.timeout(5000) });
+            assert.equal(healthRes.status, 200, `Sidecar /healthz returned ${healthRes.status}`);
+            const healthJson = await healthRes.json();
+            assert.equal(healthJson.ok, true);
+            assert.equal(healthJson.version, expectedVer, `Sidecar /healthz version mismatch: ${healthJson.version}`);
+
+            const rootRes = await fetch(`${sidecarUrl}/`, { signal: AbortSignal.timeout(5000) });
+            assert.equal(rootRes.status, 200, `Sidecar / returned ${rootRes.status}`);
+            const rootHtml = await rootRes.text();
+            assert.ok(
+              rootHtml.includes("<script src=\"/preload.js\"></script>"),
+              "Sidecar GET / missing injected /preload.js script tag",
+            );
+
+            const unauthRes = await fetch(`${sidecarUrl}/api/tool`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ name: "lead_mode_status", arguments: {} }),
+              signal: AbortSignal.timeout(5000),
+            });
+            assert.equal(unauthRes.status, 401, `Sidecar unauthenticated /api/tool returned ${unauthRes.status}`);
+
+            const authRes = await fetch(`${sidecarUrl}/api/tool`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-Sidecar-Token": sidecarToken,
+              },
+              body: JSON.stringify({ name: "lead_mode_status", arguments: {} }),
+              signal: AbortSignal.timeout(5000),
+            });
+            assert.equal(authRes.status, 200, `Sidecar authenticated /api/tool returned ${authRes.status}`);
+            const authJson = await authRes.json();
+            assert.equal(authJson.isError, undefined, `Sidecar tool call returned error: ${JSON.stringify(authJson)}`);
+            assert.ok(
+              typeof authJson.structuredContent?.openPanel === "string" &&
+                authJson.structuredContent.openPanel.length > 0,
+              `Expected non-empty structuredContent.openPanel, got: ${JSON.stringify(authJson.structuredContent)}`,
+            );
+            assert.equal(authJson.structuredContent?.sidecarRunning, true);
+
+            const exitInfo = await new Promise((resolve, reject) => {
+              const timer = setTimeout(() => {
+                reject(new Error(`Timeout waiting for sidecar graceful SIGTERM exit (stderr=${stderr})`));
+              }, 8000);
+              sidecarChild.once("exit", (code, signal) => {
+                clearTimeout(timer);
+                resolve({ code, signal });
+              });
+              sidecarChild.kill("SIGTERM");
+            });
+            assert.equal(
+              exitInfo.code,
+              0,
+              `Expected sidecar SIGTERM exit code 0, got code=${exitInfo.code} signal=${exitInfo.signal} stderr=${stderr}`,
+            );
+          } finally {
+            if (sidecarChild.exitCode === null && sidecarChild.signalCode === null) {
+              sidecarChild.kill("SIGKILL");
+            }
+          }
 
           console.log(`Release tarball smoke test passed (v${expectedVer})`);
           '

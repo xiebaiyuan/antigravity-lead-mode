@@ -7,10 +7,12 @@ import {
   buildRefreshToolArgs,
   computeDataSignature,
   createInitialState,
+  detectThemeFromColor,
   formatReceiptAnswer,
   formatShortConversationId,
   getDraftAnswer,
   getOrCreateDraft,
+  mapSidecarCssVariables,
   partitionDecisions,
   resetSessionScopedState,
   resolveEffectiveKind,
@@ -739,4 +741,213 @@ test('inbox-state: steps sync sets hydratedMeta, resets on session switches, tri
     { title: '测试', status: 'pending' },
   ];
   assert.notEqual(computeDataSignature(sigStateAdded), sig1);
+});
+
+test('inbox-state: detectThemeFromColor parses hex, rgb/rgba, color(srgb) and rejects invalid or transparent inputs', () => {
+  // Short hex (#rgb, #rgba)
+  assert.equal(detectThemeFromColor('#000'), 'dark');
+  assert.equal(detectThemeFromColor('#123'), 'dark');
+  assert.equal(detectThemeFromColor('#fff'), 'light');
+  assert.equal(detectThemeFromColor('  #EEE  '), 'light');
+  assert.equal(detectThemeFromColor('#111f'), 'dark');
+  assert.equal(detectThemeFromColor('#ffff'), 'light');
+  assert.equal(detectThemeFromColor('#0000'), null);
+
+  // Full hex (#rrggbb, #rrggbbaa)
+  assert.equal(detectThemeFromColor('#16171a'), 'dark');
+  assert.equal(detectThemeFromColor('#1E2025'), 'dark');
+  assert.equal(detectThemeFromColor('#2563eb'), 'dark');
+  assert.equal(detectThemeFromColor('#ffffff'), 'light');
+  assert.equal(detectThemeFromColor('#f6f7f9'), 'light');
+  assert.equal(detectThemeFromColor('#fde68a'), 'light');
+  assert.equal(detectThemeFromColor('#16171aff'), 'dark');
+  assert.equal(detectThemeFromColor('#00000000'), null);
+
+  // rgb(...) and rgba(...) comma & CSS Color 4 space syntax
+  assert.equal(detectThemeFromColor('rgb(22, 23, 26)'), 'dark');
+  assert.equal(detectThemeFromColor('rgb(248, 249, 250)'), 'light');
+  assert.equal(detectThemeFromColor('rgba(24, 24, 27, 0.92)'), 'dark');
+  assert.equal(detectThemeFromColor('rgba(255, 255, 255, 0.85)'), 'light');
+  assert.equal(detectThemeFromColor('rgba(0, 0, 0, 0)'), null);
+  assert.equal(detectThemeFromColor('rgb(24 24 27 / 0.8)'), 'dark');
+  assert.equal(detectThemeFromColor('rgb(245 247 250 / 100%)'), 'light');
+  assert.equal(detectThemeFromColor('rgb(100%, 100%, 100%)'), 'light');
+  assert.equal(detectThemeFromColor('rgb(10%, 10%, 12%)'), 'dark');
+  assert.equal(detectThemeFromColor('rgb(20 20 20 / 0%)'), null);
+
+  // color(srgb ...)
+  assert.equal(detectThemeFromColor('color(srgb 0.1 0.11 0.13)'), 'dark');
+  assert.equal(detectThemeFromColor('color(srgb 0.96 0.97 0.98)'), 'light');
+  assert.equal(detectThemeFromColor('color(srgb 0.1 0.1 0.1 / 0)'), null);
+
+  // Invalid / unparseable inputs
+  assert.equal(detectThemeFromColor(''), null);
+  assert.equal(detectThemeFromColor('   '), null);
+  assert.equal(detectThemeFromColor('transparent'), null);
+  assert.equal(detectThemeFromColor('var(--background)'), null);
+  assert.equal(detectThemeFromColor('#12'), null);
+  assert.equal(detectThemeFromColor('#12345'), null);
+  assert.equal(detectThemeFromColor('#gggggg'), null);
+  assert.equal(detectThemeFromColor('rgb(1, 2)'), null);
+  assert.equal(detectThemeFromColor('rgb(1, 2, 3, )'), null);
+  assert.equal(detectThemeFromColor('rgb(300, 0, 0)'), null);
+  assert.equal(detectThemeFromColor(null), null);
+  assert.equal(detectThemeFromColor(undefined), null);
+  assert.equal(detectThemeFromColor(123), null);
+});
+
+test('inbox-state: mapSidecarCssVariables maps Sidecar host tokens, trims values, and handles fallbacks/invalid inputs', () => {
+  // Full Sidecar host theme payload
+  const full = mapSidecarCssVariables({
+    '--background': ' #1e1e1e ',
+    '--card': '#252526',
+    '--muted': '#2d2d30',
+    '--foreground': '#f4f4f5',
+    '--secondary-foreground': '#d4d4d8',
+    '--muted-foreground': '#a1a1aa',
+    '--border': '#3f3f46',
+    '--primary': '#60a5fa',
+    '--font-family': '"Google Sans", sans-serif',
+    '--editor-font-family': '"Google Sans Code", monospace',
+    '--unrelated-token': 'ignored',
+  });
+
+  assert.deepEqual(full, {
+    '--color-background-primary': '#1e1e1e',
+    '--color-background-secondary': '#252526',
+    '--color-background-tertiary': '#2d2d30',
+    '--color-text-primary': '#f4f4f5',
+    '--color-text-secondary': '#a1a1aa',
+    '--color-border-primary': '#3f3f46',
+    '--color-ring-primary': '#60a5fa',
+    '--font-sans': '"Google Sans", sans-serif',
+    '--font-mono': '"Google Sans Code", monospace',
+  });
+
+  // Fallback to --secondary-foreground when --muted-foreground is absent or blank
+  assert.deepEqual(
+    mapSidecarCssVariables({
+      '--background': '#ffffff',
+      '--muted-foreground': '   ',
+      '--secondary-foreground': ' #3d4348 ',
+    }),
+    {
+      '--color-background-primary': '#ffffff',
+      '--color-text-secondary': '#3d4348',
+    },
+  );
+
+  // Ignore blank/non-string entries and handle invalid container inputs safely
+  assert.deepEqual(
+    mapSidecarCssVariables({
+      '--background': '',
+      '--card': 42,
+      '--border': null,
+      '--primary': '  #1a73e8  ',
+    }),
+    { '--color-ring-primary': '#1a73e8' },
+  );
+  assert.deepEqual(mapSidecarCssVariables(null), {});
+  assert.deepEqual(mapSidecarCssVariables(undefined), {});
+  assert.deepEqual(mapSidecarCssVariables(['--background']), {});
+});
+
+test('inbox-state: buildRefreshToolArgs preserveInactiveConversation supports Sidecar inactive polling without breaking forceLatest', () => {
+  assert.deepEqual(
+    buildRefreshToolArgs(
+      { active: false, conversationId: 'conv-sidecar-bound' },
+      { preserveInactiveConversation: true },
+    ),
+    { conversation_id: 'conv-sidecar-bound' },
+  );
+  assert.deepEqual(
+    buildRefreshToolArgs(
+      { active: null, conversationId: 'conv-sidecar-bound' },
+      { preserveInactiveConversation: true },
+    ),
+    { conversation_id: 'conv-sidecar-bound' },
+  );
+  assert.deepEqual(
+    buildRefreshToolArgs(
+      { active: false, conversationId: '   ' },
+      { preserveInactiveConversation: true },
+    ),
+    {},
+  );
+  assert.deepEqual(
+    buildRefreshToolArgs(
+      { active: false, conversationId: 'conv-sidecar-bound' },
+      { forceLatest: true, preserveInactiveConversation: true },
+    ),
+    {},
+  );
+});
+
+test('inbox-state: Sidecar first-load auto-focuses tasks tab when 0 pending and tasks/subagents/steps exist', () => {
+  // 1. Sidecar binds window.sidecar.conversationId before first fetch, then receives tasks + subagents + steps with 0 pending
+  const s1 = createInitialState();
+  applyConversationInput(s1, 'conv-sidecar-1');
+  assert.equal(s1.activeTab, 'pending');
+  applyStructuredPayloadState(s1, {
+    conversationId: 'conv-sidecar-1',
+    active: true,
+    effort: 'sidecar-ui',
+    goal: '升级双运行时侧边看板',
+    items: [],
+    tasks: [{ id: 'task-1', status: 'in_progress', subject: '实现双运行时适配' }],
+    subagents: [{ conversationId: 'sub-fe-1', role: '前端工程师', status: 'running' }],
+    steps: [{ title: '适配 Sidecar 运行时', status: 'in_progress' }],
+  });
+  assert.equal(s1.activeTab, 'tasks');
+  assert.equal(s1.hasData, true);
+  assert.equal(s1.loading, false);
+
+  // 2. Sidecar first-load with answered-only decisions (0 pending) + running subagent only
+  const s2 = createInitialState();
+  applyConversationInput(s2, 'conv-sidecar-2');
+  applyStructuredPayloadState(s2, {
+    conversationId: 'conv-sidecar-2',
+    active: true,
+    items: [{ id: 'dec-1', status: 'answered', title: '确认方案', answer: 'A' }],
+    tasks: [],
+    subagents: [{ conversationId: 'sub-be-1', role: '后端工程师', status: 'running' }],
+    steps: [],
+  });
+  assert.equal(s2.activeTab, 'tasks');
+
+  // 3. Sidecar opens on an inactive/empty session, then background poll detects lead_mode_activate + steps
+  const s3 = createInitialState();
+  applyConversationInput(s3, 'conv-sidecar-3');
+  applyStructuredPayloadState(s3, {
+    conversationId: 'conv-sidecar-3',
+    active: false,
+    items: [],
+    tasks: [],
+    subagents: [],
+    steps: [],
+    activeSessions: [],
+  });
+  assert.equal(s3.activeTab, 'pending');
+  applyStructuredPayloadState(s3, {
+    conversationId: 'conv-sidecar-3',
+    active: true,
+    effort: 'fresh',
+    items: [],
+    tasks: [],
+    subagents: [],
+    steps: [{ title: '拆解任务', status: 'in_progress' }],
+  });
+  assert.equal(s3.activeTab, 'tasks');
+
+  // 4. Sidecar first-load with pending decisions alongside tasks stays on 'pending'
+  const s4 = createInitialState();
+  applyConversationInput(s4, 'conv-sidecar-4');
+  applyStructuredPayloadState(s4, {
+    conversationId: 'conv-sidecar-4',
+    active: true,
+    items: [{ id: 'dec-p1', status: 'pending', title: '需拍板' }],
+    tasks: [{ id: 'task-1', status: 'in_progress', subject: '执行中' }],
+    subagents: [{ conversationId: 'sub-1', status: 'running' }],
+  });
+  assert.equal(s4.activeTab, 'pending');
 });

@@ -261,13 +261,21 @@ export function applyStructuredPayloadState(state, payload) {
 
 /**
  * Build arguments for `lead_decision_list` refresh calls.
- * - When `forceLatest === true` or `state.active !== true`, omit `conversation_id`
- *   so the server resolves the latest active session instead of locking onto an inactive one.
- * - Only pass `conversation_id` when `state.active === true` and `state.conversationId` is set.
+ * - When `forceLatest === true`, always omit `conversation_id`.
+ * - By default (`preserveInactiveConversation === false`), omit `conversation_id` when
+ *   `state.active !== true` so manual refresh resolves the latest active session instead
+ *   of locking onto an inactive one.
+ * - When `preserveInactiveConversation === true` (e.g. Sidecar background poll), keep
+ *   polling the currently bound `state.conversationId` so newly activated sessions surface
+ *   without unexpectedly hijacking the panel to another conversation.
  */
-export function buildRefreshToolArgs(state, { forceLatest = false } = {}) {
+export function buildRefreshToolArgs(
+  state,
+  { forceLatest = false, preserveInactiveConversation = false } = {},
+) {
   if (forceLatest === true) return {};
-  if (!state || state.active !== true) return {};
+  if (!state) return {};
+  if (!preserveInactiveConversation && state.active !== true) return {};
   const convId = normalizeConversationId(state.conversationId);
   if (!convId) return {};
   return { conversation_id: convId };
@@ -461,4 +469,169 @@ export function computeDataSignature(state) {
       activeSessions: Array.isArray(state.activeSessions) ? state.activeSessions : [],
     }),
   );
+}
+
+function parseCssChannel(token, maxVal) {
+  const trimmed = token.trim();
+  if (!trimmed) return null;
+  if (trimmed.endsWith('%')) {
+    const pct = Number(trimmed.slice(0, -1));
+    if (!Number.isFinite(pct) || pct < 0 || pct > 100) return null;
+    return (pct / 100) * maxVal;
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0 || num > maxVal) return null;
+  return num;
+}
+
+function parseCssAlpha(token) {
+  const trimmed = token.trim();
+  if (!trimmed) return null;
+  if (trimmed.endsWith('%')) {
+    const pct = Number(trimmed.slice(0, -1));
+    if (!Number.isFinite(pct)) return null;
+    return Math.min(1, Math.max(0, pct / 100));
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) return null;
+  return Math.min(1, Math.max(0, num));
+}
+
+/**
+ * Detect 'dark' or 'light' theme from a CSS color string
+ * (#rgb, #rgba, #rrggbb, #rrggbbaa, rgb(...), rgba(...), color(srgb ...)).
+ * Returns null if the color cannot be parsed or is fully transparent.
+ */
+export function detectThemeFromColor(colorStr) {
+  if (typeof colorStr !== 'string') return null;
+  const raw = colorStr.trim().toLowerCase();
+  if (!raw) return null;
+
+  let rNorm = null;
+  let gNorm = null;
+  let bNorm = null;
+
+  if (raw.startsWith('#')) {
+    const hex = raw.slice(1);
+    if (!/^[0-9a-f]+$/.test(hex)) return null;
+    if (hex.length === 3 || hex.length === 4) {
+      const r = parseInt(hex[0] + hex[0], 16);
+      const g = parseInt(hex[1] + hex[1], 16);
+      const b = parseInt(hex[2] + hex[2], 16);
+      if (hex.length === 4 && parseInt(hex[3] + hex[3], 16) === 0) return null;
+      rNorm = r / 255;
+      gNorm = g / 255;
+      bNorm = b / 255;
+    } else if (hex.length === 6 || hex.length === 8) {
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      if (hex.length === 8 && parseInt(hex.slice(6, 8), 16) === 0) return null;
+      rNorm = r / 255;
+      gNorm = g / 255;
+      bNorm = b / 255;
+    } else {
+      return null;
+    }
+  } else {
+    const rgbMatch = raw.match(/^rgba?\(\s*([^)]+?)\s*\)$/);
+    if (rgbMatch) {
+      const inner = rgbMatch[1];
+      let channels = [];
+      let alphaStr = null;
+
+      if (inner.includes(',')) {
+        const parts = inner.split(',').map((s) => s.trim());
+        if (parts.length !== 3 && parts.length !== 4) return null;
+        channels = parts.slice(0, 3);
+        if (parts.length === 4) alphaStr = parts[3];
+      } else {
+        const slashParts = inner.split('/');
+        if (slashParts.length > 2) return null;
+        channels = slashParts[0].trim().split(/\s+/).filter(Boolean);
+        if (channels.length !== 3) return null;
+        if (slashParts.length === 2) {
+          alphaStr = slashParts[1].trim();
+          if (!alphaStr) return null;
+        }
+      }
+
+      if (alphaStr !== null) {
+        const alpha = parseCssAlpha(alphaStr);
+        if (alpha === null || alpha <= 0) return null;
+      }
+
+      const r = parseCssChannel(channels[0], 255);
+      const g = parseCssChannel(channels[1], 255);
+      const b = parseCssChannel(channels[2], 255);
+      if (r === null || g === null || b === null) return null;
+      rNorm = r / 255;
+      gNorm = g / 255;
+      bNorm = b / 255;
+    } else {
+      const srgbMatch = raw.match(/^color\(\s*srgb\s+([^)]+?)\s*\)$/);
+      if (!srgbMatch) return null;
+      const slashParts = srgbMatch[1].split('/');
+      if (slashParts.length > 2) return null;
+      const channels = slashParts[0].trim().split(/\s+/).filter(Boolean);
+      if (channels.length !== 3) return null;
+      if (slashParts.length === 2) {
+        const alpha = parseCssAlpha(slashParts[1].trim());
+        if (alpha === null || alpha <= 0) return null;
+      }
+      const r = parseCssChannel(channels[0], 1);
+      const g = parseCssChannel(channels[1], 1);
+      const b = parseCssChannel(channels[2], 1);
+      if (r === null || g === null || b === null) return null;
+      rNorm = r;
+      gNorm = g;
+      bNorm = b;
+    }
+  }
+
+  if (rNorm === null || gNorm === null || bNorm === null) return null;
+  const luminance = 0.2126 * rNorm + 0.7152 * gNorm + 0.0722 * bNorm;
+  return luminance < 0.5 ? 'dark' : 'light';
+}
+
+const SIDECAR_CSS_VAR_MAP = [
+  ['--background', '--color-background-primary'],
+  ['--card', '--color-background-secondary'],
+  ['--muted', '--color-background-tertiary'],
+  ['--foreground', '--color-text-primary'],
+  ['--muted-foreground', '--color-text-secondary'],
+  ['--border', '--color-border-primary'],
+  ['--primary', '--color-ring-primary'],
+  ['--font-family', '--font-sans'],
+  ['--editor-font-family', '--font-mono'],
+];
+
+/**
+ * Map Antigravity Sidecar host CSS variables (--background, --card, etc.)
+ * to Lead Decision Inbox CSS custom properties (--color-*, --font-*).
+ */
+export function mapSidecarCssVariables(cssVars) {
+  const mapped = {};
+  if (!cssVars || typeof cssVars !== 'object' || Array.isArray(cssVars)) {
+    return mapped;
+  }
+
+  for (const [srcKey, dstKey] of SIDECAR_CSS_VAR_MAP) {
+    const raw = cssVars[srcKey];
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed) {
+        mapped[dstKey] = trimmed;
+      }
+    }
+  }
+
+  if (!mapped['--color-text-secondary'] && typeof cssVars['--secondary-foreground'] === 'string') {
+    const fallbackSecondary = cssVars['--secondary-foreground'].trim();
+    if (fallbackSecondary) {
+      mapped['--color-text-secondary'] = fallbackSecondary;
+    }
+  }
+
+  return mapped;
 }

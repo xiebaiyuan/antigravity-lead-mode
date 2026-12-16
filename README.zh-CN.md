@@ -20,9 +20,10 @@ Google Antigravity 原生 Lead 工作法插件：Lead 亲自把关需求、拆�
   - **共享任务板**：`lead_task_create`、`lead_task_update`、`lead_task_list`，支持 `priority`（`main` / `support` / `side`）、`blocked_by` 依赖与内置 `write_scope` 重叠冲突检测。
   - **非阻塞待决策收件箱 + MCP App 侧边栏**：`lead_decision_post`（支持 `single` / `multi` / `freeform`，编号 `dec-1`、`dec-2`…）、`lead_decision_list`（在侧边栏渲染可交互的**「Lead 决策箱」**面板，展示当前目标与焦点——目标自动按 `goal` → `anchor.md` → 首条用户请求回退，并同步呈现 `update_steps` 实时步骤进度、共享任务板、实时子代理成员状态与待决策项，支持激活态 5s 静默自动同步与多活跃会话切换）、`lead_decision_answer`、`lead_decision_clear`。
   - **子代理只读活动观测**：`lead_activity`（发现子代理并有界读取 `<appDataDir>/brain/<subagent-id>/.system_generated/logs/transcript.jsonl`，仅用于怀疑卡死时排障，严禁轮询进度）。
+- **原生 Sidecar 侧边看板——「Lead 看板」（`sidecars/lead_panel/`）**：与 MCP App 复用同一份单文件前端（`app/inbox.html` 双运行时）。Sidecar 存活期间（经 PID 存活探测确认），`lead_mode_activate`、`lead_mode_status`、`lead_task_*` 与 `lead_decision_*` 返回 `openPanel`，在激活、派发任务或投决策的回复末尾附带与 `/swarm` 同款的一键胶囊 `[打开 Lead 看板](sidecar://antigravity-lead-mode/lead_panel/)`；未开启 Sidecar 时返回 `openPanel: null`，零死链并自动回退到 MCP App `lead_decision_list`。Sidecar 下还额外支持点击子代理卡片直跳对应子代理会话（`toggleConversation`）与宿主主题同步。
 - **工具与回合钩子（`hooks.json`）**：
   - **`PreToolUse` 防误写守卫**：会话激活期间，拦截 Lead 根会话直接修改业务代码与仓库文档，自动放行 `.scratch/` 控制面台账、`reports/` 团队汇总与会话 artifact 目录（子代理写入不受拦截）。
-  - **`PreInvocation` 上下文提醒**：在已激活 Lead 会话的回合前注入精简状态提醒，稳住角色边界。
+  - **`PreInvocation` 上下文提醒**：在已激活 Lead 会话的回合前注入精简状态提醒（Sidecar 存活时一并提示一键看板入口），稳住角色边界。
 - **两套运行时技能**：
   - [skills/lead-mode/SKILL.md](skills/lead-mode/SKILL.md) 及 `skills/lead-mode/references/` 下四份按需参考文档。
   - [skills/team-digest/SKILL.md](skills/team-digest/SKILL.md)：收尾六块固定骨架团队汇总，落盘至 `reports/<YYYY-MM-DD>-<effort>.md`。
@@ -34,6 +35,8 @@ Google Antigravity 原生 Lead 工作法插件：Lead 亲自把关需求、拆�
    ```bash
    git clone https://github.com/xiebaiyuan/antigravity-lead-mode.git ~/.gemini/config/plugins/antigravity-lead-mode
    ```
+
+   > **首次安装或从旧版升级到 `0.3.0`**：因 **Lead 看板** Sidecar 声明了对话回传权限（`allows_user_interactions`），可在 Antigravity **Customizations** 插件页确认开启一次 Sidecar。若暂未开启，所有 MCP 工具仍正常可用，并自动回退至 `lead_decision_list` MCP App，不会输出失效链接。
 
 2. **会话内按需激活**：在需要带队的会话里直接说**「开启 Lead 模式」**或**「用 Lead 模式带队」**。
 3. Agent 会先调用 `lead_mode_activate` 并读取 `lead-mode` 技能，随后按 Lead 纪律开展工作：澄清需求并定 `#1..#M` 判据、并行派发子代理、核实证据并交付。
@@ -60,7 +63,7 @@ Lead 亲自把关需求澄清、盲区提示、方案权衡与验收判据，只
 
 子代理发消息或收工时，Antigravity 会自动唤醒 Lead。Lead 一次派完所有就绪并行子代理，回复写明「派了谁、等什么」后立刻结束回合等通知，**严禁**循环调用 `manage_subagents(list)`、`lead_activity`、`lead_task_list` 或定时器刷进度。
 
-遇到仅影响局部支线的非阻塞取舍时，Lead 用 `lead_decision_post` 记入待决箱（`dec-1`、`dec-2`…）并调用 `lead_decision_list` 打开侧边栏**「Lead 决策箱」**供你异步批复，其他无依赖主线继续推进。
+遇到仅影响局部支线的非阻塞取舍时，Lead 用 `lead_decision_post` 记入待决箱（`dec-1`、`dec-2`…），其他无依赖主线继续推进。**Lead 看板** Sidecar 运行时，激活、派单、建任务或投决策的回复末尾会附带一键胶囊 `[打开 Lead 看板](sidecar://antigravity-lead-mode/lead_panel/)`（支持点击子代理卡片直跳会话）；Sidecar 未开启时自动回退由 `lead_decision_list` 打开侧边栏**「Lead 决策箱」** MCP App 供你异步批复。
 
 ### 4. 三级风险分级验收与团队汇总
 
@@ -84,7 +87,7 @@ Antigravity 内置 `/swarm` 属于宿主自带的多代理运行时，提供共�
 | 写作用域冲突校验 | `lead_task_*` 强制检测相对路径 `write_scope` 重叠 | 靠 `brief` 口头划分，无机械校验 |
 | 上下文分叉与热切模型 | 默认 `invoke_subagent` 靠自包含 Prompt、`worklog` 与 `handoff` 交接（显式 `/swarm` 下可切换原生能力） | 原生 `fork` 继承任意成员历史、对 `waiting` 成员原地切模型并查实时配额、`tasks`/`n` 一键分片 |
 | 配额与模型策略 | 按角色四档路由（`flash` / `inherit` / `pro` / `flash_lite`），主动控成本 | 默认全员沿用协调者模型，另含可选常驻 `monitor` / `narrator` 代理 |
-| 观测界面与异步拍板 | 零额外代理耗 token 的 MCP App「Lead 决策箱」，支持单选/多选/自由文本异步拍板与任务板视图 | 原生 Swarm UI（总览、留言板、UI 截图时间轴），无异步决策箱 |
+| 观测界面与异步拍板 | 零额外代理耗 token 的双运行时侧边看板（Sidecar「Lead 看板」+ MCP App 自动回退）：支持对话内一键 `sidecar://` 胶囊入口（带 PID 存活探测）、点击子代理卡片直跳对应会话（`toggleConversation`）、宿主主题同步、任务板视图与单选/多选/自由文本异步拍板 | 原生 Swarm UI（总览、留言板、UI 截图时间轴），无异步决策箱 |
 | 范围、验收与止损护栏 | 主目标/支撑/枝节三级分流、`leftovers.md`、三级验收与三条阻塞白名单、独立验收与返工双封顶（≤2 次 / ≤2 轮）、连续 2 轮无增长止损 | 可选 `verifier` 与 `[checkpoint]` 增量集成，无硬预算与返工止损线 |
 | 资产沉淀与跨会话续跑 | `anchor.md` 宪章、`worklog` 工作日志与六块骨架 `team-digest` 结项报告 | 依赖持久化留言板 `#seq` 流水，无结构化结项汇总 |
 
@@ -114,6 +117,6 @@ Antigravity 内置 `/swarm` 属于宿主自带的多代理运行时，提供共�
 
 ## 来源与致谢
 
-本插件的 Lead 工作法、三级判级、四态收尾契约、分级验收护栏、长程止损回路与团队汇总骨架移植自开源项目 [xiebaiyuan/dsh-lead-mode](https://github.com/xiebaiyuan/dsh-lead-mode)（`0.3.4`），并围绕 Google Antigravity 原生子代理、物理工作区隔离、工具钩子与 MCP App 架构完成了深度重构与适配。
+本插件的 Lead 工作法、三级判级、四态收尾契约、分级验收护栏、长程止损回路与团队汇总骨架移植自开源项目 [xiebaiyuan/dsh-lead-mode](https://github.com/xiebaiyuan/dsh-lead-mode)（`0.3.4`），并围绕 Google Antigravity 原生子代理、物理工作区隔离、工具钩子、Sidecar 与 MCP App 架构完成了深度重构与适配。
 
 MIT 许可。

@@ -20,9 +20,10 @@ Core components bundled in this plugin:
   - **Shared task board**: `lead_task_create`, `lead_task_update`, `lead_task_list` with `priority` (`main` / `support` / `side`), `blocked_by` dependencies, and built-in `write_scope` overlap conflict detection.
   - **Non-blocking decision inbox + MCP App**: `lead_decision_post` (`single` / `multi` / `freeform`, IDs `dec-1`, `dec-2`, ...), `lead_decision_list` (opens the interactive **Lead Decision Inbox** / **Lead 决策箱** side-pane app displaying the current goal with automatic fallback `goal` → `anchor.md` → first user request, current focus, live step progress from `update_steps`, shared task board, real-time subagent status, and pending decisions, with 5s silent auto-sync while active and multi-session switching), `lead_decision_answer`, `lead_decision_clear`.
   - **Read-only activity inspection**: `lead_activity` discovers spawned subagents and reads bounded recent events from `<appDataDir>/brain/<subagent-id>/.system_generated/logs/transcript.jsonl` strictly for stall troubleshooting (never for progress polling).
+- **Native Sidecar panel — Lead Panel (`sidecars/lead_panel/`)**: Reuses the same single-file frontend (`app/inbox.html`) in dual-runtime mode (Sidecar HTTP bridge + MCP App). When the Sidecar is alive (verified via PID liveness check), `lead_mode_activate`, `lead_mode_status`, `lead_task_*`, and `lead_decision_*` return `openPanel` so activation, dispatch, task, and decision replies end with a `/swarm`-style one-click pill `[打开 Lead 看板](sidecar://antigravity-lead-mode/lead_panel/)`. When the Sidecar is disabled or stopped, `openPanel` is `null`—emitting zero dead links and falling back automatically to the `lead_decision_list` MCP App. Running as a Sidecar also unlocks clicking any subagent card to jump straight to its conversation (`toggleConversation`) and automatic host theme synchronization.
 - **Hooks (`hooks.json`)**:
   - **`PreToolUse` write guard**: While Lead mode is active on the root session, blocks direct writes to business source code and repo docs while allowing `.scratch/` ledgers (`anchor.md`, `leftovers.md`), `reports/` team digests, and the conversation artifact directory (subagents are unaffected).
-  - **`PreInvocation` context reminder**: Injects concise active-session Lead status reminders so boundaries stay visible across turns.
+  - **`PreInvocation` context reminder**: Injects concise active-session Lead status reminders (including the one-click Lead Panel shortcut while the Sidecar is alive) so boundaries stay visible across turns.
 - **Two runtime skills**:
   - [skills/lead-mode/SKILL.md](skills/lead-mode/SKILL.md) plus four on-demand reference guides under `skills/lead-mode/references/`.
   - [skills/team-digest/SKILL.md](skills/team-digest/SKILL.md) for six-section end-of-effort team digests saved to `reports/<YYYY-MM-DD>-<effort>.md`.
@@ -34,6 +35,8 @@ Core components bundled in this plugin:
    ```bash
    git clone https://github.com/xiebaiyuan/antigravity-lead-mode.git ~/.gemini/config/plugins/antigravity-lead-mode
    ```
+
+   > **First install or upgrade to `0.3.0`**: Because the **Lead Panel** Sidecar declares conversation callback permissions (`allows_user_interactions`), confirm and enable the Sidecar once on Antigravity's **Customizations** plugin page. If left disabled, all MCP tools stay functional and automatically fall back to the `lead_decision_list` MCP App with zero dead links.
 
 2. **Activate on demand in any session**: Tell the agent **"开启 Lead 模式"** (or **"Start Lead mode"** / **"Orchestrate this in Lead mode"**).
 3. The agent calls `lead_mode_activate`, loads the `lead-mode` skill, and begins acting strictly as Lead—clarifying requirements, scoping criteria `#1..#M`, delegating execution to subagents, and verifying evidence before reporting back.
@@ -60,7 +63,7 @@ Two narrow exceptions let the Lead answer directly without spawning a member: tr
 
 Antigravity automatically wakes the Lead when a subagent sends a message or completes. The Lead dispatches all ready parallel subagents in one turn, states who was dispatched and what it is waiting for, and ends its turn immediately—never polling `manage_subagents(list)`, `lead_activity`, `lead_task_list`, or timers.
 
-When a non-blocking tradeoff arises on one branch, the Lead posts it with `lead_decision_post` (`dec-1`, `dec-2`, ...) and opens the side-pane **Lead Decision Inbox** via `lead_decision_list` so you can answer asynchronously while independent primary tracks keep moving.
+When a non-blocking tradeoff arises on one branch, the Lead posts it with `lead_decision_post` (`dec-1`, `dec-2`, ...) so you can answer asynchronously while independent primary tracks keep moving. Whenever the **Lead Panel** Sidecar is running, activation, dispatch, task, and decision replies end with a one-click `[打开 Lead 看板](sidecar://antigravity-lead-mode/lead_panel/)` pill (with direct subagent conversation switching via `toggleConversation`); if the Sidecar is off, `lead_decision_list` opens the side-pane **Lead Decision Inbox** MCP App as a fallback.
 
 ### 4. Three-tier verification, guardrails & team digest
 
@@ -84,7 +87,7 @@ Antigravity's built-in `/swarm` provides a host-level multi-agent runtime—incl
 | Write-scope conflict check | `lead_task_*` enforces overlap detection across relative-path `write_scope` entries | Informal division inside `brief`; no automated overlap check |
 | Context fork & live model switch | Default `invoke_subagent` relies on self-contained prompts, `worklog`, and `handoff` files (switches to native primitives under explicit `/swarm`) | Native `fork` from any member's history, in-place model switch on `waiting` members with live quota checks, and one-shot sharding via `tasks`/`n` |
 | Quota & model policy | Four-tier role-based routing (`flash` / `inherit` / `pro` / `flash_lite`) to manage cost | All members default to the coordinator's model, with optional standing `monitor` / `narrator` agents |
-| UI & async decisions | Zero-extra-agent-token MCP App (**Lead Decision Inbox**) supporting non-blocking single/multi/freeform decisions and task-board view | Native Swarm UI (Overview, message board, UI screenshot timeline); no async decision inbox |
+| UI & async decisions | Dual-runtime **Lead Panel** Sidecar + MCP App fallback (zero extra agent tokens): in-chat one-click `sidecar://` shortcut pill (with PID liveness check), click-to-jump subagent cards (`toggleConversation`), host theme sync, shared task board, and non-blocking single/multi/freeform decisions | Native Swarm UI (Overview, message board, UI screenshot timeline); no async decision inbox |
 | Scope, verification & stop-loss | Three-tier triage (Primary/Supporting/Side), `leftovers.md`, three-tier verification with 3-item blocker whitelist, caps on independent verification & rework (≤2 checks / ≤2 rounds), and 2-round stall stop-loss | Optional `verifier` and `[checkpoint]` incremental integration; no hard budget or rework stop-loss caps |
 | Artifacts & cross-session continuity | `anchor.md` charter, append-only `worklog` files, and six-section `team-digest` closing report | Relies on persisted message-board `#seq` logs; no structured closing digest |
 
@@ -114,6 +117,6 @@ Antigravity's built-in `/swarm` provides a host-level multi-agent runtime—incl
 
 ## Attribution & License
 
-The Lead operating methodology, triage discipline, four-state closing contract, tiered verification guardrails, long-horizon stop-loss loop, and six-section team digest format are adapted from [xiebaiyuan/dsh-lead-mode](https://github.com/xiebaiyuan/dsh-lead-mode) (release `0.3.4`), re-architected from the ground up for Google Antigravity's native subagent, workspace isolation, hook, and MCP App architecture.
+The Lead operating methodology, triage discipline, four-state closing contract, tiered verification guardrails, long-horizon stop-loss loop, and six-section team digest format are adapted from [xiebaiyuan/dsh-lead-mode](https://github.com/xiebaiyuan/dsh-lead-mode) (release `0.3.4`), re-architected from the ground up for Google Antigravity's native subagent, workspace isolation, hook, Sidecar, and MCP App architecture.
 
 MIT License.

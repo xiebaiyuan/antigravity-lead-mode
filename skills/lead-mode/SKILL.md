@@ -21,6 +21,7 @@ description: 开启 Lead 模式、以 Lead 身份多成员并行拆活、使用�
 - **共享任务板**：`lead_task_create`、`lead_task_update`、`lead_task_list`（支持 `priority: main / support / side`、`blocked_by` 与 `write_scope` 冲突检测）。
 - **待决策收件箱**：`lead_decision_post`（投递非阻塞局部取舍，编号 `dec-1`…）、`lead_decision_list`（打开侧边栏「Lead 决策箱」面板，同步展示待决项与任务板）、`lead_decision_answer`、`lead_decision_clear`。
 - **排障观测**：`lead_activity`（只读扫描子代理 `transcript.jsonl`，仅怀疑卡死时排障一次，严禁轮询）。
+- **原生侧边看板（Sidecar）**：插件附带 `Lead 看板` Sidecar（`sidecars/lead_panel/`），复用与「Lead 决策箱」同一份前端并支持点击子代理卡片直跳会话。`lead_mode_activate`、`lead_mode_status`、`lead_task_create`、`lead_task_update`、`lead_decision_post`、`lead_decision_list` 会先做 Sidecar 进程 PID 存活探测，仅确认存活时返回 `openPanel`（`[打开 Lead 看板](sidecar://antigravity-lead-mode/lead_panel/)`）与 `sidecarRunning: true`；Sidecar 未开启或已退出时返回 `openPanel: null`，此时绝不编造 `sidecar://` 链接，继续用 `lead_decision_list` 呼出 MCP App 兜底。
 
 **防误写守卫**：会话激活后，`PreToolUse` 守卫仅放行 `.scratch/` 台账、`reports/` 汇总与当前会话 `artifact` 目录，拦截 Lead 根会话对业务代码和仓库文档的直接修改（子代理不受拦截），严禁绕过。`.scratch/<effort>/anchor.md` 与 `leftovers.md` 不进 git，Lead 可直接维护。
 
@@ -92,6 +93,8 @@ description: 开启 Lead 模式、以 Lead 身份多成员并行拆活、使用�
 子代理回信或结束任务时系统**会自动唤醒你**。**严禁轮询 `manage_subagents(list)`、`lead_activity`、`lead_task_list` 或设 `schedule` 定时器刷进度**（这些工具只用于派单前查在场情况，或明确怀疑卡死时排障一次）。
 
 固定做法：满足 §7.2 并行条件的任务**一次全部派完**，回复写清「派了谁、等什么」后**立刻结束回合**；有先后依赖的先登记依赖，等前一块唤醒后再派下一批。
+
+当本轮调用的控制面工具返回非空 `openPanel` 时，在回复最后一行单独原样附上该快捷入口（如 `[打开 Lead 看板](sidecar://antigravity-lead-mode/lead_panel/)`），再结束回合等待自动唤醒；未返回 `openPanel`（或为 `null`）时绝不编造 `sidecar://` 链接。
 
 ## 5 六维过一遍与复用策略
 
