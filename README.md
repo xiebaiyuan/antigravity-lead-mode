@@ -72,6 +72,28 @@ Members return a 4-state closing contract (`DONE`, `DONE_WITH_CONCERNS`, `BLOCKE
 
 Seven acceptance guardrails enforce a strict budget (max 1 independent verification per single round, max 2 across long-horizon efforts; max 2 total rework rounds; default-pass presumption with a strict 3-item blocker whitelist; verbatim 4-part defect packets; regression locks). Any effort with 2+ members or 2+ rounds finishes by writing a six-section digest to `reports/<YYYY-MM-DD>-<effort>.md` via `team-digest`.
 
+## Comparison with built-in `/swarm`
+
+Antigravity's built-in `/swarm` provides a host-level multi-agent runtime—including a shared message board, channels, context `fork`, in-place model switching, and a native Swarm UI. `antigravity-lead-mode` operates at the plugin layer as an engineering governance and control plane—adding a `PreToolUse` write guard, `write_scope` overlap checks, an asynchronous decision inbox, and tiered verification with stop-loss guardrails. Because they live at different layers, you can use either on its own or layer them together.
+
+| Dimension | `antigravity-lead-mode` (this plugin) | Built-in `/swarm` |
+|---|---|---|
+| Role & layer | Plugin-level engineering orchestration protocol & control plane | Host-level multi-agent runtime (marked Preview & Quota Heavy) |
+| Communication topology | Hub-and-spoke: member reports pass through Lead verification before forwarding | Mesh shared message board: `#seq` references, direct peer `@` handoffs, `#channel` threads, and recursive helper spawning by workers |
+| Main-session write guard | `PreToolUse` hook blocks direct writes to business code and repo docs (with symlink traversal protection) | Prompt convention only; no tool-level hook enforcement |
+| Write-scope conflict check | `lead_task_*` enforces overlap detection across relative-path `write_scope` entries | Informal division inside `brief`; no automated overlap check |
+| Context fork & live model switch | Default `invoke_subagent` relies on self-contained prompts, `worklog`, and `handoff` files (switches to native primitives under explicit `/swarm`) | Native `fork` from any member's history, in-place model switch on `waiting` members with live quota checks, and one-shot sharding via `tasks`/`n` |
+| Quota & model policy | Four-tier role-based routing (`flash` / `inherit` / `pro` / `flash_lite`) to manage cost | All members default to the coordinator's model, with optional standing `monitor` / `narrator` agents |
+| UI & async decisions | Zero-extra-agent-token MCP App (**Lead Decision Inbox**) supporting non-blocking single/multi/freeform decisions and task-board view | Native Swarm UI (Overview, message board, UI screenshot timeline); no async decision inbox |
+| Scope, verification & stop-loss | Three-tier triage (Primary/Supporting/Side), `leftovers.md`, three-tier verification with 3-item blocker whitelist, caps on independent verification & rework (≤2 checks / ≤2 rounds), and 2-round stall stop-loss | Optional `verifier` and `[checkpoint]` incremental integration; no hard budget or rework stop-loss caps |
+| Artifacts & cross-session continuity | `anchor.md` charter, append-only `worklog` files, and six-section `team-digest` closing report | Relies on persisted message-board `#seq` logs; no structured closing digest |
+
+**When to use which:**
+
+- **`antigravity-lead-mode` alone (default `invoke_subagent`)**: Everyday 2–4 member parallel work where quota control, strict write guards, and bounded verification matter most.
+- **Built-in `/swarm` alone**: Ad-hoc high-concurrency sharding or rapid visual UI iteration when you only need a shared message board, direct peer handoffs, and the screenshot timeline without governance ledgers.
+- **`/swarm` + `antigravity-lead-mode` together**: Large-scale parallel runs, frequent peer reviews, or long-running work that need live model switching and sharding—call `lead_mode_activate` inside `/swarm` to combine the host runtime with the write guard, write-scope conflict checks, async decision inbox, and stop-loss guardrails (see [skills/lead-mode/references/swarm-integration.md](skills/lead-mode/references/swarm-integration.md)).
+
 ## Platform boundaries & `/swarm` support
 
 - **Model switching & context compaction**: Standard `invoke_subagent` does not support switching an existing subagent's model mid-flight or forcing context compaction from a plugin. When upgrading to `pro` after 2 stagnant rounds or recovering from context degradation, the member writes its `worklog` and `handoff-<mate>-<n>.md`, merges isolated workspace changes, and a fresh subagent takes over at the target `Model` tier (`inherit` / `pro` / `flash` / `flash_lite`).

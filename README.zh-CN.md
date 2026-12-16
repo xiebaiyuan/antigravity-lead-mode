@@ -72,6 +72,28 @@ Lead 亲自把关需求澄清、盲区提示、方案权衡与验收判据，只
 
 七条护栏锁死验收成本：单轮独立验收最多 1 次、长程多轮全量加增量合计最多 2 次；返工总预算最多 2 轮；默认按通过推定并执行三条阻塞白名单；缺陷包四件套原文转发实现者并附防回退锁。凡涉及 2 个以上成员或跨 2 轮以上的任务，收尾由 `team-digest` 落盘六块骨架汇总至 `reports/<YYYY-MM-DD>-<effort>.md`。
 
+## 与内置 `/swarm` 蜂群模式对比
+
+Antigravity 内置 `/swarm` 属于宿主自带的多代理运行时，提供共享留言板、频道、上下文 `fork`、原地切模型与原生 Swarm 面板；`antigravity-lead-mode` 属于插件层的工程治理与控制面，提供 `PreToolUse` 防误写守卫、`write_scope` 冲突校验、异步决策箱与分级验收及止损纪律。两者分属不同层级，既可独立使用，也可叠加运行。
+
+| 维度 | `antigravity-lead-mode`（本插件） | Antigravity 内置 `/swarm` |
+|---|---|---|
+| 定位与层级 | 插件级工程带队协议与控制面 | 宿主级多代理运行时（官方标为 Preview & Quota Heavy） |
+| 通信拓扑 | 星型主从：成员回报全部经 Lead 核证后再转发 | 网状共享留言板：`#seq` 序号引用、成员直接 `@` 接力、多频道 `#channel`，worker 可递归派生助手 |
+| 防主会话误写 | `PreToolUse` 钩子硬拦截业务代码与仓库文档写入（含 symlink 防穿透） | 仅靠提示词约定，无工具级钩子拦截 |
+| 写作用域冲突校验 | `lead_task_*` 强制检测相对路径 `write_scope` 重叠 | 靠 `brief` 口头划分，无机械校验 |
+| 上下文分叉与热切模型 | 默认 `invoke_subagent` 靠自包含 Prompt、`worklog` 与 `handoff` 交接（显式 `/swarm` 下可切换原生能力） | 原生 `fork` 继承任意成员历史、对 `waiting` 成员原地切模型并查实时配额、`tasks`/`n` 一键分片 |
+| 配额与模型策略 | 按角色四档路由（`flash` / `inherit` / `pro` / `flash_lite`），主动控成本 | 默认全员沿用协调者模型，另含可选常驻 `monitor` / `narrator` 代理 |
+| 观测界面与异步拍板 | 零额外代理耗 token 的 MCP App「Lead 决策箱」，支持单选/多选/自由文本异步拍板与任务板视图 | 原生 Swarm UI（总览、留言板、UI 截图时间轴），无异步决策箱 |
+| 范围、验收与止损护栏 | 主目标/支撑/枝节三级分流、`leftovers.md`、三级验收与三条阻塞白名单、独立验收与返工双封顶（≤2 次 / ≤2 轮）、连续 2 轮无增长止损 | 可选 `verifier` 与 `[checkpoint]` 增量集成，无硬预算与返工止损线 |
+| 资产沉淀与跨会话续跑 | `anchor.md` 宪章、`worklog` 工作日志与六块骨架 `team-digest` 结项报告 | 依赖持久化留言板 `#seq` 流水，无结构化结项汇总 |
+
+**怎么选：**
+
+- **单用 `antigravity-lead-mode`（默认 `invoke_subagent`）**：日常 2–4 成员并行开发，优先控配额、强防误写与有界验收。
+- **单用内置 `/swarm`**：临时高并发切片或高频 UI 视觉迭代，只需共享留言板、成员直连与截图时间轴，无需额外治理台账。
+- **`/swarm` + `antigravity-lead-mode` 叠加**：大规模并发、高频互审或长跑任务需要热切模型与批量分片时，在 `/swarm` 会话中同步调用 `lead_mode_activate`，兼得宿主运行时能力与防误写守卫、写冲突检测、异步决策箱及止损护栏（详见 [skills/lead-mode/references/swarm-integration.md](skills/lead-mode/references/swarm-integration.md)）。
+
 ## 平台边界与 `/swarm` 兼容
 
 - **中途换模型与上下文压缩**：常规 `invoke_subagent` 模式不支持对已有子代理中途切模型，也不支持由插件强制触发子代理上下文压缩。连续 2 轮主目标无增长需升档到 `pro`，或遇到上下文降级时，统一走「补完工作日志与 `handoff-<mate>-<n>.md` → 合入改动 → 新建目标档位子代理续作」。
