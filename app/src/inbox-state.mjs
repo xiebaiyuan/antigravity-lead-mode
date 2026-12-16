@@ -15,6 +15,20 @@ function normalizeOptionalText(value) {
   return trimmed ? trimmed : null;
 }
 
+function createDefaultSwarmUi() {
+  return {
+    subTab: 'members',
+    channel: 'all',
+    search: '',
+    senderFilter: null,
+    showKilled: false,
+    expandAllEdges: false,
+    hideInactiveGraph: false,
+    replayIndex: null,
+    highlightedSeq: null,
+  };
+}
+
 function resetSessionData(state) {
   state.items = [];
   state.tasks = [];
@@ -26,6 +40,16 @@ function resetSessionData(state) {
   state.goalSource = null;
   state.currentFocus = null;
   state.hydratedMeta = false;
+  state.swarm = null;
+  state.swarmEtag = null;
+  if (state.swarmUi && typeof state.swarmUi === 'object') {
+    state.swarmUi.channel = 'all';
+    state.swarmUi.senderFilter = null;
+    state.swarmUi.replayIndex = null;
+    state.swarmUi.highlightedSeq = null;
+  } else {
+    state.swarmUi = createDefaultSwarmUi();
+  }
 }
 
 /**
@@ -48,10 +72,13 @@ export function createInitialState() {
     subagents: [],
     steps: [],
     activeSessions: [],
+    swarm: null,
+    swarmEtag: null,
+    swarmUi: createDefaultSwarmUi(),
     autoRefresh: true,
     userSelectedTab: false,
     lastSyncAt: null,
-    activeTab: 'pending', // 'pending' | 'resolved' | 'tasks'
+    activeTab: 'pending', // 'pending' | 'resolved' | 'tasks' | 'swarm'
     highlightedId: null,
     drafts: new Map(), // id -> { single: string, multi: Set<string>, text: string }
     busyIds: new Set(),
@@ -467,8 +494,508 @@ export function computeDataSignature(state) {
       subagents: Array.isArray(state.subagents) ? state.subagents : [],
       steps: Array.isArray(state.steps) ? state.steps : [],
       activeSessions: Array.isArray(state.activeSessions) ? state.activeSessions : [],
+      swarmFound: Boolean(state.swarm?.found),
+      swarmEtag: state.swarmEtag ?? null,
     }),
   );
+}
+
+function isSwarmRoleWorker(member) {
+  if (!member || typeof member !== 'object') return false;
+  return (
+    member.isRoleWorker === true ||
+    member.role === 'narrator' ||
+    member.role === 'monitor'
+  );
+}
+
+/**
+ * Apply GET /api/swarm response payload onto unified inbox state.
+ * Returns { changed: boolean } indicating whether UI-relevant Swarm data changed.
+ */
+export function applySwarmPayloadState(state, payload) {
+  if (!state || typeof state !== 'object') return { changed: false };
+  if (!state.swarmUi || typeof state.swarmUi !== 'object') {
+    state.swarmUi = createDefaultSwarmUi();
+  }
+
+  if (!payload || typeof payload !== 'object' || payload.found !== true) {
+    const hadSwarm = Boolean(state.swarm || state.swarmEtag);
+    state.swarm = null;
+    state.swarmEtag = null;
+    state.swarmUi.channel = 'all';
+    state.swarmUi.senderFilter = null;
+    state.swarmUi.replayIndex = null;
+    state.swarmUi.highlightedSeq = null;
+
+    if (state.activeTab === 'swarm') {
+      const { pendingItems } = partitionDecisions(state.items);
+      const hasLeadWork =
+        (Array.isArray(state.tasks) && state.tasks.length > 0) ||
+        (Array.isArray(state.subagents) && state.subagents.length > 0) ||
+        (Array.isArray(state.steps) && state.steps.length > 0);
+      state.activeTab = pendingItems.length > 0 ? 'pending' : hasLeadWork ? 'tasks' : 'pending';
+    }
+    return { changed: hadSwarm };
+  }
+
+  if (payload.unchanged === true) {
+    const nextEtag = normalizeOptionalText(payload.etag);
+    if (nextEtag) {
+      state.swarmEtag = nextEtag;
+    }
+    return { changed: false };
+  }
+
+  const nextEtag = normalizeOptionalText(payload.etag);
+  state.swarmEtag = nextEtag;
+
+  const channels = Array.isArray(payload.channels) ? [...payload.channels] : [];
+  const members = Array.isArray(payload.members) ? [...payload.members] : [];
+  const messages = Array.isArray(payload.messages) ? [...payload.messages] : [];
+  const edges = Array.isArray(payload.edges) ? [...payload.edges] : [];
+
+  state.swarm = {
+    found: true,
+    etag: nextEtag,
+    conversationId: normalizeConversationId(payload.conversationId),
+    swarmId: normalizeConversationId(payload.swarmId),
+    member: normalizeOptionalText(payload.member),
+    title: typeof payload.title === 'string' ? payload.title : '',
+    head: typeof payload.head === 'number' ? payload.head : messages.length,
+    totalMessages:
+      typeof payload.totalMessages === 'number' ? payload.totalMessages : messages.length,
+    truncated: Boolean(payload.truncated),
+    channels,
+    overview: payload.overview && typeof payload.overview === 'object' ? { ...payload.overview } : null,
+    counts: payload.counts && typeof payload.counts === 'object' ? { ...payload.counts } : null,
+    members,
+    messages,
+    edges,
+  };
+
+  if (state.swarmUi.channel && state.swarmUi.channel !== 'all') {
+    const validChannels = new Set(
+      channels
+        .map((ch) => (ch && typeof ch.name === 'string' ? ch.name.trim() : ''))
+        .filter(Boolean),
+    );
+    if (!validChannels.has(state.swarmUi.channel)) {
+      state.swarmUi.channel = 'all';
+    }
+  }
+
+  if (typeof state.swarmUi.replayIndex === 'number') {
+    const nonControlCount = messages.filter((m) => m && !m.isControl).length;
+    if (nonControlCount === 0) {
+      state.swarmUi.replayIndex = null;
+    } else if (state.swarmUi.replayIndex >= nonControlCount) {
+      state.swarmUi.replayIndex = nonControlCount - 1;
+    } else if (state.swarmUi.replayIndex < 0) {
+      state.swarmUi.replayIndex = 0;
+    }
+  }
+
+  const { pendingItems } = partitionDecisions(state.items);
+  const hasLeadTasks =
+    (Array.isArray(state.tasks) && state.tasks.length > 0) ||
+    (Array.isArray(state.subagents) && state.subagents.length > 0) ||
+    (Array.isArray(state.steps) && state.steps.length > 0);
+  if (!state.userSelectedTab && state.active !== true && pendingItems.length === 0 && !hasLeadTasks) {
+    state.activeTab = 'swarm';
+  }
+
+  return { changed: true };
+}
+
+/**
+ * Filter Swarm board messages by control flag, channel, sender, and keyword
+ * (matches agent name, text content, or #<seq>).
+ */
+export function filterSwarmMessages(
+  messages,
+  { channel = 'all', search = '', sender = null, includeControl = false } = {},
+) {
+  if (!Array.isArray(messages)) return [];
+
+  const channelFilter =
+    typeof channel === 'string' && channel.trim() && channel.trim() !== 'all'
+      ? channel.trim()
+      : null;
+  const senderFilter =
+    typeof sender === 'string' && sender.trim() ? sender.trim() : null;
+  const query =
+    typeof search === 'string' && search.trim() ? search.trim().toLowerCase() : null;
+
+  const result = [];
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue;
+    if (!includeControl && msg.isControl === true) continue;
+
+    if (channelFilter) {
+      const msgChannel =
+        typeof msg.channel === 'string' && msg.channel.trim() ? msg.channel.trim() : 'main';
+      if (msgChannel !== channelFilter) continue;
+    }
+
+    if (senderFilter && msg.agent !== senderFilter) continue;
+
+    if (query) {
+      const agentStr = typeof msg.agent === 'string' ? msg.agent.toLowerCase() : '';
+      const textStr = typeof msg.text === 'string' ? msg.text.toLowerCase() : '';
+      const seqStr =
+        msg.seq !== undefined && msg.seq !== null ? `#${String(msg.seq).toLowerCase()}` : '';
+      if (!agentStr.includes(query) && !textStr.includes(query) && !seqStr.includes(query)) {
+        continue;
+      }
+    }
+
+    result.push(msg);
+  }
+
+  return result;
+}
+
+/**
+ * Compute directed communication graph (and optional time-travel replay state)
+ * from Swarm members and non-control board messages.
+ */
+export function computeSwarmReplayGraph(
+  members,
+  messages,
+  { maxSeq = null, expandAll = false, hideInactive = false } = {},
+) {
+  const validMessages = (Array.isArray(messages) ? messages : []).filter(
+    (m) => m && typeof m === 'object' && m.isControl !== true,
+  );
+
+  const hasMaxSeq = maxSeq !== null && maxSeq !== undefined && Number.isFinite(Number(maxSeq));
+  const limitSeq = hasMaxSeq ? Number(maxSeq) : null;
+
+  const windowMessages = hasMaxSeq
+    ? validMessages.filter((m) => Number.isFinite(Number(m.seq)) && Number(m.seq) <= limitSeq)
+    : validMessages;
+
+  const activeMessage = hasMaxSeq
+    ? windowMessages.find((m) => Number(m.seq) === limitSeq) || null
+    : null;
+  const activeSeq = activeMessage ? activeMessage.seq : null;
+
+  // Build ordered node map from members first
+  const nodeMap = new Map();
+  if (Array.isArray(members)) {
+    for (const m of members) {
+      if (!m || typeof m !== 'object' || typeof m.name !== 'string' || !m.name.trim()) continue;
+      const name = m.name.trim();
+      if (!nodeMap.has(name)) {
+        nodeMap.set(name, {
+          ...m,
+          name,
+          role: m.role || (name === 'coordinator' ? 'coordinator' : 'worker'),
+          status: m.status || 'waiting',
+          isRoleWorker: isSwarmRoleWorker(m),
+          allPosts: 0,
+          windowPosts: 0,
+          isActiveSender: false,
+          isActiveTarget: false,
+        });
+      }
+    }
+  }
+
+  const ensureNode = (rawName) => {
+    if (typeof rawName !== 'string') return null;
+    const name = rawName.trim();
+    if (!name) return null;
+    if (!nodeMap.has(name)) {
+      nodeMap.set(name, {
+        name,
+        conversationId: null,
+        role: name === 'coordinator' ? 'coordinator' : 'worker',
+        isRoleWorker: false,
+        model: null,
+        status: 'waiting',
+        posts: 0,
+        unread: 0,
+        steps: 0,
+        activity: null,
+        failure: null,
+        isSelf: false,
+        allPosts: 0,
+        windowPosts: 0,
+        isActiveSender: false,
+        isActiveTarget: false,
+      });
+    }
+    return nodeMap.get(name);
+  };
+
+  // First pass: collect spoken and directly mentioned members in the window
+  const spokenInWindow = new Set();
+  const directMentionedInWindow = new Set();
+
+  for (const msg of windowMessages) {
+    const from = typeof msg.agent === 'string' ? msg.agent.trim() : '';
+    if (from) {
+      const fromNode = ensureNode(from);
+      if (fromNode) {
+        spokenInWindow.add(from);
+        fromNode.windowPosts += 1;
+        if (msg.all === true) {
+          fromNode.allPosts += 1;
+        }
+      }
+    }
+
+    if (Array.isArray(msg.mentions)) {
+      for (const rawTarget of msg.mentions) {
+        const target = typeof rawTarget === 'string' ? rawTarget.trim() : '';
+        if (!target || target === from) continue;
+        ensureNode(target);
+        directMentionedInWindow.add(target);
+      }
+    }
+  }
+
+  // Second pass: accumulate edges (direct + viaAll)
+  const edgeMap = new Map();
+  const getOrCreateEdge = (from, to) => {
+    const key = `${from}\u0000${to}`;
+    let entry = edgeMap.get(key);
+    if (!entry) {
+      entry = {
+        from,
+        to,
+        direct: 0,
+        viaAll: 0,
+        activeDirect: false,
+        activeViaAll: false,
+      };
+      edgeMap.set(key, entry);
+    }
+    return entry;
+  };
+
+  const allKnownNodes = Array.from(nodeMap.values());
+  const channelSubscribers = new Map();
+  for (const node of allKnownNodes) {
+    if (node.status === 'killed' || node.isRoleWorker || !Array.isArray(node.channels)) continue;
+    for (const rawCh of node.channels) {
+      if (typeof rawCh !== 'string') continue;
+      const ch = rawCh.trim();
+      if (!ch || ch === '*') continue;
+      let subs = channelSubscribers.get(ch);
+      if (!subs) {
+        subs = new Set();
+        channelSubscribers.set(ch, subs);
+      }
+      subs.add(node.name);
+    }
+  }
+
+  for (const msg of windowMessages) {
+    const from = typeof msg.agent === 'string' ? msg.agent.trim() : '';
+    if (!from) continue;
+    const isCurrentStep = activeMessage !== null && msg === activeMessage;
+
+    const directTargets = new Set();
+    if (Array.isArray(msg.mentions)) {
+      for (const rawTarget of msg.mentions) {
+        const target = typeof rawTarget === 'string' ? rawTarget.trim() : '';
+        if (!target || target === from || directTargets.has(target)) continue;
+        directTargets.add(target);
+      }
+    }
+    if (Array.isArray(msg.channelMentions)) {
+      for (const rawCh of msg.channelMentions) {
+        const ch = typeof rawCh === 'string' ? rawCh.trim() : '';
+        const subs = ch ? channelSubscribers.get(ch) : null;
+        if (!subs) continue;
+        for (const target of subs) {
+          if (target !== from) {
+            directTargets.add(target);
+          }
+        }
+      }
+    }
+
+    for (const target of directTargets) {
+      const edge = getOrCreateEdge(from, target);
+      edge.direct += 1;
+      if (isCurrentStep) {
+        edge.activeDirect = true;
+      }
+    }
+
+    if (msg.all === true) {
+      for (const candidate of allKnownNodes) {
+        const target = candidate.name;
+        if (target === from || directTargets.has(target)) continue;
+        if (candidate.isRoleWorker) continue;
+        // Skip killed members that had zero direct participation in the window
+        if (
+          candidate.status === 'killed' &&
+          !spokenInWindow.has(target) &&
+          !directMentionedInWindow.has(target)
+        ) {
+          continue;
+        }
+        const edge = getOrCreateEdge(from, target);
+        edge.viaAll += 1;
+        if (isCurrentStep) {
+          edge.activeViaAll = true;
+        }
+      }
+    }
+  }
+
+  // Build visible edges according to expandAll flag
+  const candidateEdges = [];
+  for (const raw of edgeMap.values()) {
+    if (expandAll) {
+      const count = raw.direct + raw.viaAll;
+      if (count <= 0) continue;
+      candidateEdges.push({
+        from: raw.from,
+        to: raw.to,
+        direct: raw.direct,
+        viaAll: raw.viaAll,
+        count,
+        isAllOnly: raw.direct === 0 && raw.viaAll > 0,
+        isActive: raw.activeDirect || raw.activeViaAll,
+      });
+    } else {
+      if (raw.direct <= 0) continue;
+      candidateEdges.push({
+        from: raw.from,
+        to: raw.to,
+        direct: raw.direct,
+        viaAll: raw.viaAll,
+        count: raw.direct,
+        isAllOnly: false,
+        isActive: raw.activeDirect,
+      });
+    }
+  }
+
+  // Track nodes involved in active step / active edges
+  const activeNodeNames = new Set();
+  const activeTargetNames = new Set();
+  if (activeMessage && typeof activeMessage.agent === 'string' && activeMessage.agent.trim()) {
+    activeNodeNames.add(activeMessage.agent.trim());
+  }
+  for (const edge of candidateEdges) {
+    if (edge.isActive) {
+      activeNodeNames.add(edge.from);
+      activeNodeNames.add(edge.to);
+      activeTargetNames.add(edge.to);
+    }
+  }
+
+  // Filter nodes
+  const visibleNodes = [];
+  const visibleNodeNames = new Set();
+  for (const node of allKnownNodes) {
+    const participated = spokenInWindow.has(node.name) || directMentionedInWindow.has(node.name);
+    const isActiveNode = activeNodeNames.has(node.name);
+
+    // Hide narrator/monitor role workers unless they actually participated or are active
+    if (node.isRoleWorker && !participated && !isActiveNode) {
+      continue;
+    }
+
+    if (hideInactive && node.status === 'killed' && !participated && !isActiveNode) {
+      continue;
+    }
+
+    const enriched = {
+      ...node,
+      isActiveSender: Boolean(activeMessage && activeMessage.agent === node.name),
+      isActiveTarget: activeTargetNames.has(node.name),
+    };
+    visibleNodes.push(enriched);
+    visibleNodeNames.add(node.name);
+  }
+
+  // Ensure no dangling edges reference filtered-out nodes
+  const visibleEdges = candidateEdges.filter(
+    (e) => visibleNodeNames.has(e.from) && visibleNodeNames.has(e.to),
+  );
+
+  return {
+    nodes: visibleNodes,
+    edges: visibleEdges,
+    activeSeq,
+    activeMessage,
+  };
+}
+
+/**
+ * Compute deterministic circular/hub-and-spoke layout coordinates for Swarm graph nodes.
+ * Places coordinator at the center (or top anchor for 2-3 nodes) and distributes peers evenly.
+ */
+export function computeCircularGraphLayout(nodes, { width = 340, height = 240 } = {}) {
+  if (!Array.isArray(nodes) || nodes.length === 0) return [];
+
+  const safeW = Number.isFinite(width) && width > 40 ? width : 340;
+  const safeH = Number.isFinite(height) && height > 40 ? height : 240;
+  const padX = Math.min(54, Math.max(24, safeW * 0.16));
+  const padY = Math.min(34, Math.max(20, safeH * 0.14));
+  const cx = safeW / 2;
+  const cy = safeH / 2;
+  const rx = Math.max(16, cx - padX);
+  const ry = Math.max(16, cy - padY);
+  const round1 = (v) => Math.round(v * 10) / 10;
+
+  if (nodes.length === 1) {
+    return [{ ...nodes[0], x: round1(cx), y: round1(cy) }];
+  }
+
+  const coordIdx = nodes.findIndex(
+    (n) => n && (n.role === 'coordinator' || n.name === 'coordinator'),
+  );
+
+  if (coordIdx >= 0) {
+    const coordinator = nodes[coordIdx];
+    const others = nodes.filter((_, idx) => idx !== coordIdx);
+
+    if (others.length === 1) {
+      return [
+        { ...coordinator, x: round1(cx), y: round1(padY + ry * 0.25) },
+        { ...others[0], x: round1(cx), y: round1(safeH - padY - ry * 0.25) },
+      ];
+    }
+
+    if (others.length === 2) {
+      return [
+        { ...coordinator, x: round1(cx), y: round1(padY + ry * 0.2) },
+        { ...others[0], x: round1(cx - rx * 0.72), y: round1(safeH - padY - ry * 0.2) },
+        { ...others[1], x: round1(cx + rx * 0.72), y: round1(safeH - padY - ry * 0.2) },
+      ];
+    }
+
+    const laidOut = [{ ...coordinator, x: round1(cx), y: round1(cy) }];
+    const stepAngle = (Math.PI * 2) / others.length;
+    for (let i = 0; i < others.length; i += 1) {
+      const angle = -Math.PI / 2 + i * stepAngle;
+      laidOut.push({
+        ...others[i],
+        x: round1(cx + rx * Math.cos(angle)),
+        y: round1(cy + ry * Math.sin(angle)),
+      });
+    }
+    return laidOut;
+  }
+
+  const stepAngle = (Math.PI * 2) / nodes.length;
+  return nodes.map((node, i) => {
+    const angle = -Math.PI / 2 + i * stepAngle;
+    return {
+      ...node,
+      x: round1(cx + rx * Math.cos(angle)),
+      y: round1(cy + ry * Math.sin(angle)),
+    };
+  });
 }
 
 function parseCssChannel(token, maxVal) {

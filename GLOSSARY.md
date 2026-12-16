@@ -145,7 +145,7 @@ Antigravity 子代理原生提供的工作区隔离模式，通过 `invoke_subag
 
 **Lead 决策箱（待决策收件箱）**:
 本插件 MCP 工具 `lead_decision_post` / `lead_decision_list` / `lead_decision_answer` / `lead_decision_clear` 维护的非阻塞待拍板收件箱，配合侧边栏 MCP App「Lead 决策箱」供用户异步批复（决策编号 `dec-1`、`dec-2`…）；侧边栏面板除待拍板项外，还同步展示当前目标与焦点、共享任务板、原生步骤进度（`update_steps`）及实时子代理状态。
-同时提供原生 Sidecar 侧边看板（**Lead 看板**，`sidecars/lead_panel/`），复用同一份单文件前端并支持点击子代理卡片直跳对应会话；确认 Sidecar 存活时，控制面工具返回对话内一键入口链接 `[打开 Lead 看板](sidecar://antigravity-lead-mode/lead_panel/)`，未开启时自动回退至 `lead_decision_list` MCP App。
+同时提供原生 Sidecar 侧边看板（**Lead 看板**，`sidecars/lead_panel/`），复用同一份单文件前端并支持点击子代理或蜂群成员卡片直跳对应会话；在 `/swarm` 会话（协调者或 worker 会话）下自动扩展「蜂群」视角，同屏展示成员实时动态、留言板流水与 `@mention` 关系图回放（常规 Lead 会话下零干扰隐藏）。确认 Sidecar 存活时，控制面工具返回对话内一键入口链接 `[打开 Lead 看板](sidecar://antigravity-lead-mode/lead_panel/)`，未开启时自动回退至 `lead_decision_list` MCP App。
 只收不阻塞其余并行主线的局部承重取舍；阻塞全局方向或不可逆高风险决策仍停派当场请示。
 别叫成：遗留清单、工单系统
 

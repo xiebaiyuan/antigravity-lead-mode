@@ -132,6 +132,7 @@ jobs:
 
           SMOKE_PKG="${SMOKE_DIR}/antigravity-lead-mode" \
           SMOKE_DATA="${SMOKE_DIR}/data" \
+          SMOKE_APP_DATA="${SMOKE_DIR}/app-data" \
           node --input-type=module -e '
           import assert from "node:assert/strict";
           import { execFileSync, spawn } from "node:child_process";
@@ -229,7 +230,7 @@ jobs:
           assert.ok(fs.existsSync(sidecarMainPath), `Missing packaged sidecar main.mjs: ${sidecarMainPath}`);
 
           const sidecarDataDir = path.join(process.env.SMOKE_DATA, "sidecar-data");
-          const sidecarAppDataDir = path.join(process.env.SMOKE_DATA, "sidecar-app-data");
+          const sidecarAppDataDir = process.env.SMOKE_APP_DATA;
           fs.mkdirSync(sidecarDataDir, { recursive: true });
           fs.mkdirSync(sidecarAppDataDir, { recursive: true });
 
@@ -319,6 +320,91 @@ jobs:
               `Expected non-empty structuredContent.openPanel, got: ${JSON.stringify(authJson.structuredContent)}`,
             );
             assert.equal(authJson.structuredContent?.sidecarRunning, true);
+
+            const unauthSwarmRes = await fetch(`${sidecarUrl}/api/swarm?conversationId=smoke-conv`, {
+              signal: AbortSignal.timeout(5000),
+            });
+            assert.equal(
+              unauthSwarmRes.status,
+              401,
+              `Sidecar unauthenticated /api/swarm returned ${unauthSwarmRes.status}`,
+            );
+
+            const missingSwarmRes = await fetch(`${sidecarUrl}/api/swarm?conversationId=smoke-conv`, {
+              headers: { "X-Sidecar-Token": sidecarToken },
+              signal: AbortSignal.timeout(5000),
+            });
+            assert.equal(
+              missingSwarmRes.status,
+              200,
+              `Sidecar authenticated /api/swarm (non-swarm) returned ${missingSwarmRes.status}`,
+            );
+            const missingSwarmJson = await missingSwarmRes.json();
+            assert.equal(
+              missingSwarmJson.found,
+              false,
+              `Expected found=false for non-swarm conversation, got: ${JSON.stringify(missingSwarmJson)}`,
+            );
+
+            const smokeSwarmDir = path.join(
+              sidecarAppDataDir,
+              "brain",
+              "smoke-swarm",
+              ".system_generated",
+              "swarm",
+            );
+            fs.mkdirSync(smokeSwarmDir, { recursive: true });
+            fs.writeFileSync(
+              path.join(smokeSwarmDir, "members.json"),
+              JSON.stringify({
+                title: "Smoke Swarm",
+                members: {
+                  coordinator: { conversation_id: "smoke-swarm", role: "coordinator" },
+                  worker: { conversation_id: "smoke-worker", role: "worker" },
+                },
+              }),
+              "utf8",
+            );
+            fs.writeFileSync(
+              path.join(smokeSwarmDir, "board.jsonl"),
+              `${JSON.stringify({
+                seq: 1,
+                agent: "coordinator",
+                text: "@worker verify release smoke",
+                time: "2026-12-16T00:00:00Z",
+              })}\n`,
+              "utf8",
+            );
+
+            const swarmRes = await fetch(`${sidecarUrl}/api/swarm?conversationId=smoke-swarm`, {
+              headers: { "X-Sidecar-Token": sidecarToken },
+              signal: AbortSignal.timeout(5000),
+            });
+            assert.equal(swarmRes.status, 200, `Sidecar /api/swarm returned ${swarmRes.status}`);
+            const swarmJson = await swarmRes.json();
+            assert.equal(swarmJson.found, true, `Expected found=true, got: ${JSON.stringify(swarmJson)}`);
+            assert.equal(swarmJson.members?.length, 2, `Expected 2 members, got: ${swarmJson.members?.length}`);
+            assert.equal(swarmJson.messages?.length, 1, `Expected 1 message, got: ${swarmJson.messages?.length}`);
+            assert.equal(swarmJson.edges?.length, 1, `Expected 1 edge, got: ${swarmJson.edges?.length}`);
+            assert.ok(
+              typeof swarmJson.etag === "string" && swarmJson.etag.length > 0,
+              `Expected non-empty etag, got: ${JSON.stringify(swarmJson.etag)}`,
+            );
+
+            const etagSwarmRes = await fetch(
+              `${sidecarUrl}/api/swarm?conversationId=smoke-swarm&etag=${encodeURIComponent(swarmJson.etag)}`,
+              {
+                headers: { "X-Sidecar-Token": sidecarToken },
+                signal: AbortSignal.timeout(5000),
+              },
+            );
+            assert.equal(etagSwarmRes.status, 200, `Sidecar /api/swarm ETag re-query returned ${etagSwarmRes.status}`);
+            const etagSwarmJson = await etagSwarmRes.json();
+            assert.equal(
+              etagSwarmJson.unchanged,
+              true,
+              `Expected unchanged=true on ETag hit, got: ${JSON.stringify(etagSwarmJson)}`,
+            );
 
             const exitInfo = await new Promise((resolve, reject) => {
               const timer = setTimeout(() => {

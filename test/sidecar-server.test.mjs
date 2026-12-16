@@ -643,3 +643,197 @@ test('sidecar subprocess: sidecars/lead_panel/main.mjs starts, answers /healthz,
     ws.cleanup();
   }
 });
+
+test('sidecar HTTP server: GET /api/swarm auth, method check, found:false, full snapshot, worker reverse lookup, and ETag incremental hit', async () => {
+  const ws = createTempWorkspace('lead-sidecar-swarm-');
+  const token = 'swarm-endpoint-token-456';
+  const coordId = 'swarm-coord-http-1';
+  const workerId = 'swarm-worker-http-1';
+
+  const serverInfo = await startSidecarServer({
+    port: 0,
+    token,
+    dataDir: ws.dataDir,
+    appDataDir: ws.appDataDir,
+    env: {
+      LEAD_MODE_DATA_DIR: ws.dataDir,
+      ANTIGRAVITY_APP_DATA_DIR: ws.appDataDir,
+      PLUGIN_ROOT,
+    },
+  });
+
+  try {
+    // 1. 401 unauthorized when token missing or wrong
+    const unauthRes = await fetch(`${serverInfo.url}/api/swarm?conversationId=${coordId}`);
+    assert.equal(unauthRes.status, 401);
+    assert.deepEqual(await unauthRes.json(), { error: 'unauthorized' });
+
+    const badTokenRes = await fetch(`${serverInfo.url}/api/swarm?conversationId=${coordId}`, {
+      headers: { 'X-Sidecar-Token': 'wrong-token' },
+    });
+    assert.equal(badTokenRes.status, 401);
+    assert.deepEqual(await badTokenRes.json(), { error: 'unauthorized' });
+
+    // 2. 405 Method Not Allowed for non-GET with valid token
+    const postMethodRes = await fetch(`${serverInfo.url}/api/swarm?conversationId=${coordId}`, {
+      method: 'POST',
+      headers: { 'X-Sidecar-Token': token, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(postMethodRes.status, 405);
+    assert.equal(postMethodRes.headers.get('allow'), 'GET');
+
+    // 3. Non-swarm conversation & path traversal return 200 { found: false }
+    const notSwarmRes = await fetch(
+      `${serverInfo.url}/api/swarm?conversationId=plain-conv-001&token=${token}`,
+    );
+    assert.equal(notSwarmRes.status, 200);
+    assert.equal(notSwarmRes.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await notSwarmRes.json(), {
+      found: false,
+      conversationId: 'plain-conv-001',
+      swarmId: null,
+      member: null,
+    });
+
+    const traversalRes = await fetch(
+      `${serverInfo.url}/api/swarm?conversationId=${encodeURIComponent('../etc/passwd')}`,
+      { headers: { 'X-Sidecar-Token': token } },
+    );
+    assert.equal(traversalRes.status, 200);
+    const traversalJson = await traversalRes.json();
+    assert.equal(traversalJson.found, false);
+    assert.equal(traversalJson.swarmId, null);
+
+    // 4. Seed real Swarm files under appDataDir/brain/<coordId>/.system_generated/swarm/
+    const swarmDir = path.join(ws.appDataDir, 'brain', coordId, '.system_generated', 'swarm');
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Sidecar Swarm Live',
+        members: {
+          coordinator: {
+            conversation_id: coordId,
+            role: 'coordinator',
+            model: 'gemini-4-pro',
+            channels: ['*'],
+            last_read_seq: 2,
+          },
+          parser: {
+            conversation_id: workerId,
+            role: 'worker',
+            model: 'gemini-4-flash',
+            channels: ['main', 'backend'],
+            last_read_seq: 1,
+          },
+        },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, 'board.jsonl'),
+      `${[
+        JSON.stringify({
+          seq: 1,
+          agent: 'coordinator',
+          text: '@parser 实现 GET /api/swarm',
+          time: '2026-12-16T12:00:00Z',
+        }),
+        JSON.stringify({
+          seq: 2,
+          agent: 'parser',
+          channel: 'backend',
+          text: '@coordinator 接口已就绪',
+          time: '2026-12-16T12:01:00Z',
+        }),
+      ].join('\n')}\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, 'plan.json'),
+      JSON.stringify({
+        goal: { title: '打通 Swarm 看板接口', line: 'Sidecar 提供增量快照' },
+        tasks: { parser: '完成 lib/swarm.mjs' },
+      }),
+      'utf8',
+    );
+
+    // Query as coordinator via X-Sidecar-Token
+    const coordRes = await fetch(
+      `${serverInfo.url}/api/swarm?conversationId=${coordId}&tail=1`,
+      { headers: { 'X-Sidecar-Token': token } },
+    );
+    assert.equal(coordRes.status, 200);
+    const coordSnap = await coordRes.json();
+    assert.equal(coordSnap.found, true);
+    assert.equal(coordSnap.unchanged, false);
+    assert.equal(coordSnap.swarmId, coordId);
+    assert.equal(coordSnap.member, 'coordinator');
+    assert.equal(coordSnap.title, 'Sidecar Swarm Live');
+    assert.equal(coordSnap.head, 2);
+    assert.equal(coordSnap.totalMessages, 2);
+    assert.equal(coordSnap.truncated, true);
+    assert.equal(coordSnap.messages.length, 1);
+    assert.equal(coordSnap.messages[0].seq, 2);
+    assert.equal(coordSnap.overview.source, 'plan');
+    assert.equal(coordSnap.overview.goalTitle, '打通 Swarm 看板接口');
+    assert.equal(coordSnap.edges.length, 2);
+    assert.ok(typeof coordSnap.etag === 'string' && coordSnap.etag.length > 0);
+
+    // 5. ETag hit returns unchanged: true
+    const etagHitRes = await fetch(
+      `${serverInfo.url}/api/swarm?conversationId=${coordId}&tail=1&etag=${coordSnap.etag}`,
+      { headers: { 'X-Sidecar-Token': token } },
+    );
+    assert.equal(etagHitRes.status, 200);
+    assert.deepEqual(await etagHitRes.json(), {
+      found: true,
+      unchanged: true,
+      etag: coordSnap.etag,
+      conversationId: coordId,
+      swarmId: coordId,
+      member: 'coordinator',
+    });
+
+    // 6. Worker reverse lookup via ?token= query param
+    const workerRes = await fetch(
+      `${serverInfo.url}/api/swarm?conversationId=${workerId}&token=${token}`,
+    );
+    assert.equal(workerRes.status, 200);
+    const workerSnap = await workerRes.json();
+    assert.equal(workerSnap.found, true);
+    assert.equal(workerSnap.unchanged, false);
+    assert.equal(workerSnap.swarmId, coordId);
+    assert.equal(workerSnap.member, 'parser');
+    const parserEntry = workerSnap.members.find((m) => m.name === 'parser');
+    assert.equal(parserEntry.isSelf, true);
+    assert.equal(parserEntry.unread, 1);
+
+    // 7. Mutate board.jsonl -> previous ETag misses and returns updated snapshot
+    fs.appendFileSync(
+      path.join(swarmDir, 'board.jsonl'),
+      `${JSON.stringify({
+        seq: 3,
+        agent: 'coordinator',
+        text: '@parser 验收通过',
+        time: '2026-12-16T12:02:00Z',
+      })}\n`,
+      'utf8',
+    );
+    const updatedRes = await fetch(
+      `${serverInfo.url}/api/swarm?conversationId=${coordId}&tail=1&etag=${coordSnap.etag}`,
+      { headers: { 'X-Sidecar-Token': token } },
+    );
+    assert.equal(updatedRes.status, 200);
+    const updatedSnap = await updatedRes.json();
+    assert.equal(updatedSnap.found, true);
+    assert.equal(updatedSnap.unchanged, false);
+    assert.notEqual(updatedSnap.etag, coordSnap.etag);
+    assert.equal(updatedSnap.head, 3);
+    assert.equal(updatedSnap.messages[0].seq, 3);
+  } finally {
+    await serverInfo.close();
+    ws.cleanup();
+  }
+});

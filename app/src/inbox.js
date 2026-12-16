@@ -6,6 +6,7 @@ import {
 import {
   applyConversationInput,
   applyStructuredPayloadState,
+  applySwarmPayloadState,
   buildActionToolArgs,
   buildRefreshToolArgs,
   computeDataSignature,
@@ -21,6 +22,7 @@ import {
   sortSubagentsForDisplay,
   sortTasksForDisplay,
 } from './inbox-state.mjs';
+import { renderSwarmTab, stopSwarmReplay } from './swarm-view.mjs';
 
 const KIND_LABELS = {
   single: '单选',
@@ -447,6 +449,86 @@ function isUserEditingControl() {
   return tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT';
 }
 
+async function fetchSwarmFromSidecar(explicitConvId = null, { ignoreEtag = false } = {}) {
+  if (!isSidecarRuntime()) return null;
+
+  const convId =
+    (typeof explicitConvId === 'string' && explicitConvId.trim()) ||
+    (typeof state.conversationId === 'string' && state.conversationId.trim()) ||
+    (typeof window.sidecar?.conversationId === 'string' && window.sidecar.conversationId.trim()) ||
+    null;
+
+  const params = new URLSearchParams();
+  if (convId) {
+    params.set('conversationId', convId);
+  }
+  const canReuseEtag =
+    !ignoreEtag &&
+    Boolean(state.swarm?.found) &&
+    typeof state.swarmEtag === 'string' &&
+    Boolean(state.swarmEtag.trim()) &&
+    (!convId || convId === state.conversationId);
+  if (canReuseEtag) {
+    params.set('etag', state.swarmEtag.trim());
+  }
+  params.set('tail', '160');
+
+  try {
+    const res = await window.sidecar.fetch(`/api/swarm?${params.toString()}`, {
+      method: 'GET',
+    });
+    if (!res || !res.ok) return null;
+    const bodyText = await res.text();
+    if (!bodyText) return null;
+    const parsed = JSON.parse(bodyText);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    // Gracefully ignore missing /api/swarm endpoint or transient errors so Lead panel is unaffected.
+    return null;
+  }
+}
+
+function jumpToConversation(convId) {
+  if (!canJumpToConversation() || !convId) return;
+  try {
+    window.sidecar.ui.toggleConversation(convId);
+  } catch (err) {
+    showToast(
+      `打开会话失败：${err instanceof Error ? err.message : String(err)}`,
+      'warning',
+    );
+  }
+}
+
+async function sendMessageToSwarmCoordinator(text, coordinatorConvId) {
+  const cleanText = typeof text === 'string' ? text.trim() : '';
+  if (!cleanText) return false;
+  if (!canSendChatMessage()) {
+    showToast('当前视图未开放消息发送能力。', 'warning');
+    return false;
+  }
+
+  try {
+    const msgRes = await sendChatMessage(cleanText, coordinatorConvId);
+    if (msgRes?.isError) {
+      const detail = msgRes.error ? `（${msgRes.error}）` : '';
+      showToast(`发送消息被宿主拒绝${detail}。`, 'warning');
+      return false;
+    }
+    showToast('已发送消息至蜂群协调者。', 'success');
+    setTimeout(() => {
+      if (!state.refreshing) {
+        silentSyncFromServer();
+      }
+    }, 1200);
+    return true;
+  } catch (err) {
+    const detail = err instanceof Error && err.message ? err.message.slice(0, 80) : String(err);
+    showToast(`发送消息失败：${detail}`, 'warning');
+    return false;
+  }
+}
+
 async function silentSyncFromServer() {
   const sidecarMode = isSidecarRuntime();
   if (!state.connected || !state.autoRefresh) return;
@@ -462,21 +544,39 @@ async function silentSyncFromServer() {
   const beforeSig = computeDataSignature(state);
 
   try {
-    const result = await callBackendTool(
-      'lead_decision_list',
-      buildRefreshToolArgs(state, { preserveInactiveConversation: sidecarMode }),
-    );
+    const [leadSettled, swarmSettled] = await Promise.allSettled([
+      callBackendTool(
+        'lead_decision_list',
+        buildRefreshToolArgs(state, { preserveInactiveConversation: sidecarMode }),
+      ),
+      sidecarMode ? fetchSwarmFromSidecar(targetConvId) : Promise.resolve(null),
+    ]);
 
     if (reqSeq !== refreshRequestSeq) return;
     if (state.conversationId !== targetConvId) return;
     if (isUserEditingControl()) return;
 
-    if (!result?.isError && result?.structuredContent) {
-      applyStructuredPayload(result.structuredContent);
-      const afterSig = computeDataSignature(state);
-      if (afterSig !== beforeSig || wasWithoutData) {
-        render();
+    if (
+      leadSettled.status === 'fulfilled' &&
+      !leadSettled.value?.isError &&
+      leadSettled.value?.structuredContent
+    ) {
+      applyStructuredPayload(leadSettled.value.structuredContent);
+    }
+
+    let swarmChanged = false;
+    if (sidecarMode && swarmSettled.status === 'fulfilled' && swarmSettled.value !== null) {
+      const res = applySwarmPayloadState(state, swarmSettled.value);
+      swarmChanged = Boolean(res?.changed);
+      if (state.swarm?.found === true) {
+        state.hasData = true;
+        state.loading = false;
       }
+    }
+
+    const afterSig = computeDataSignature(state);
+    if (afterSig !== beforeSig || swarmChanged || wasWithoutData) {
+      render();
     }
   } catch {
     // Silent background sync ignores transient errors to avoid disrupting active work.
@@ -506,6 +606,7 @@ async function switchActiveSession(targetConvId) {
   const nextId = targetConvId.trim();
   if (nextId === state.conversationId) return;
 
+  stopSwarmReplay();
   applyConversationInput(state, nextId);
   syncConfirmClearTimers();
   await refreshFromServer({ silent: false, conversationId: nextId });
@@ -525,6 +626,7 @@ async function refreshFromServer({
   if (state.refreshing) return;
 
   const reqSeq = ++refreshRequestSeq;
+  const sidecarMode = isSidecarRuntime();
   state.refreshing = true;
   if (!silent) {
     state.globalError = null;
@@ -535,30 +637,76 @@ async function refreshFromServer({
     typeof conversationId === 'string' && conversationId.trim()
       ? conversationId.trim()
       : null;
+  const keepCurrentConv = Boolean(sidecarMode && state.swarm?.found === true);
   const toolArgs = explicitConvId
     ? { conversation_id: explicitConvId }
-    : buildRefreshToolArgs(state, { forceLatest });
+    : buildRefreshToolArgs(state, {
+        forceLatest,
+        preserveInactiveConversation: keepCurrentConv,
+      });
+
+  const initialSwarmConvId =
+    explicitConvId ||
+    (typeof state.conversationId === 'string' && state.conversationId.trim()
+      ? state.conversationId.trim()
+      : null) ||
+    (sidecarMode && typeof window.sidecar?.conversationId === 'string' && window.sidecar.conversationId.trim()
+      ? window.sidecar.conversationId.trim()
+      : null);
 
   try {
-    const result = await callBackendTool('lead_decision_list', toolArgs);
+    const [leadSettled, swarmSettled] = await Promise.allSettled([
+      callBackendTool('lead_decision_list', toolArgs),
+      sidecarMode
+        ? fetchSwarmFromSidecar(initialSwarmConvId, { ignoreEtag: !state.swarm?.found })
+        : Promise.resolve(null),
+    ]);
     if (reqSeq !== refreshRequestSeq) return;
 
-    if (result?.isError) {
+    let leadOk = false;
+    if (leadSettled.status === 'rejected') {
+      const err = leadSettled.reason;
       if (!silent || !state.hasData) {
-        state.globalError = extractResultError(result, '刷新决策箱失败');
+        state.globalError = `刷新失败：${err instanceof Error ? err.message : String(err)}`;
       }
-    } else if (result?.structuredContent) {
-      applyStructuredPayload(result.structuredContent);
-      if (!silent) {
-        showToast(
-          explicitConvId
-            ? '已切换活跃会话并同步最新状态。'
-            : '已同步最新决策箱与任务板状态。',
-          'info',
-        );
+    } else {
+      const result = leadSettled.value;
+      if (result?.isError) {
+        if (!silent || !state.hasData) {
+          state.globalError = extractResultError(result, '刷新决策箱失败');
+        }
+      } else if (result?.structuredContent) {
+        applyStructuredPayload(result.structuredContent);
+        leadOk = true;
+      } else if (!state.hasData) {
+        state.globalError = '服务端未返回有效状态数据，请点击刷新重试。';
       }
-    } else if (!state.hasData) {
-      state.globalError = '服务端未返回有效状态数据，请点击刷新重试。';
+    }
+
+    if (sidecarMode) {
+      let swarmPayload = swarmSettled.status === 'fulfilled' ? swarmSettled.value : null;
+      if (state.conversationId && state.conversationId !== initialSwarmConvId) {
+        swarmPayload = await fetchSwarmFromSidecar(state.conversationId, { ignoreEtag: true });
+        if (reqSeq !== refreshRequestSeq) return;
+      }
+      if (swarmPayload !== null) {
+        applySwarmPayloadState(state, swarmPayload);
+        if (state.swarm?.found === true) {
+          state.hasData = true;
+          state.loading = false;
+        }
+      }
+    }
+
+    if (!silent && (leadOk || state.swarm?.found === true)) {
+      const toastMsg = explicitConvId
+        ? '已切换活跃会话并同步最新状态。'
+        : state.swarm?.found === true && state.active !== true
+          ? '已同步最新蜂群协作状态。'
+          : state.swarm?.found === true
+            ? '已同步最新决策箱、任务板与蜂群状态。'
+            : '已同步最新决策箱与任务板状态。';
+      showToast(toastMsg, 'info');
     }
   } catch (err) {
     if (reqSeq !== refreshRequestSeq) return;
@@ -774,9 +922,41 @@ function getOtherActiveSessions() {
   );
 }
 
+function getSwarmSummaryStats() {
+  const swarm = state.swarm;
+  if (!swarm || swarm.found !== true) {
+    return { found: false, working: 0, active: 0 };
+  }
+  const counts = swarm.counts && typeof swarm.counts === 'object' ? swarm.counts : null;
+  if (counts) {
+    return {
+      found: true,
+      working: Number(counts.working) || 0,
+      active: Number(counts.active) || 0,
+    };
+  }
+  const members = Array.isArray(swarm.members) ? swarm.members : [];
+  let working = 0;
+  let active = 0;
+  for (const m of members) {
+    if (!m || m.isRoleWorker || m.role === 'narrator' || m.role === 'monitor') continue;
+    if (m.status === 'working') working += 1;
+    if (m.status !== 'killed') active += 1;
+  }
+  return { found: true, working, active };
+}
+
 function renderTopbar(pendingCount) {
+  const swarmStats = getSwarmSummaryStats();
+  const isPureSwarm = swarmStats.found && state.active !== true;
+  const appTitle = isPureSwarm
+    ? '蜂群看板'
+    : swarmStats.found
+      ? 'Lead · 蜂群'
+      : 'Lead 决策箱';
+
   const left = el('div', { className: 'topbar-left' }, [
-    el('span', { className: 'app-title', textContent: 'Lead 决策箱' }),
+    el('span', { className: 'app-title', textContent: appTitle }),
   ]);
 
   if (state.active === true) {
@@ -784,6 +964,25 @@ function renderTopbar(pendingCount) {
       el('span', { className: 'badge badge-active' }, [
         el('span', { className: 'badge-dot' }),
         'Lead 已激活',
+      ]),
+    );
+    if (swarmStats.found) {
+      left.appendChild(
+        el('span', { className: swarmStats.working > 0 ? 'badge badge-running' : 'badge badge-info' }, [
+          swarmStats.working > 0
+            ? el('span', { className: 'pulse-dot pulse-dot-subagent', 'aria-hidden': 'true' })
+            : el('span', { className: 'badge-dot' }),
+          swarmStats.working > 0 ? `蜂群 ${swarmStats.working} 运行中` : `蜂群 ${swarmStats.active} 成员`,
+        ]),
+      );
+    }
+  } else if (isPureSwarm) {
+    left.appendChild(
+      el('span', { className: swarmStats.working > 0 ? 'badge badge-running' : 'badge badge-active' }, [
+        swarmStats.working > 0
+          ? el('span', { className: 'pulse-dot pulse-dot-subagent', 'aria-hidden': 'true' })
+          : el('span', { className: 'badge-dot' }),
+        swarmStats.working > 0 ? `蜂群运行中 · ${swarmStats.working}` : '蜂群已连接',
       ]),
     );
   } else if (state.active === false) {
@@ -872,12 +1071,14 @@ function renderTopbar(pendingCount) {
     }
   }
 
-  left.appendChild(
-    el('span', {
-      className: pendingCount > 0 ? 'badge badge-pending-alert' : 'badge badge-neutral',
-      textContent: pendingCount > 0 ? `${pendingCount} 项待拍板` : '0 项待决',
-    }),
-  );
+  if (pendingCount > 0 || !isPureSwarm) {
+    left.appendChild(
+      el('span', {
+        className: pendingCount > 0 ? 'badge badge-pending-alert' : 'badge badge-neutral',
+        textContent: pendingCount > 0 ? `${pendingCount} 项待拍板` : '0 项待决',
+      }),
+    );
+  }
 
   const lastSyncLabel = formatTime(state.lastSyncAt);
   const autoSyncBtn = el(
@@ -909,8 +1110,9 @@ function renderTopbar(pendingCount) {
       type: 'button',
       className: 'btn btn-compact',
       disabled: state.refreshing || !canCallBackendTools(),
-      title:
-        state.active === false
+      title: isPureSwarm
+        ? '从服务端重新拉取最新蜂群与会话状态'
+        : state.active === false
           ? '当前会话未激活，点击将自动定位最新活跃 Lead 会话并刷新'
           : '从服务端重新拉取最新决策与任务状态',
       onClick: () => refreshFromServer({ silent: false }),
@@ -935,13 +1137,21 @@ function renderOverviewCard(tasks, subagents, steps) {
   const doneStepsCount = stepList.filter((s) => s && s.status === 'done').length;
   const failedStepsCount = stepList.filter((s) => s && s.status === 'failed').length;
 
+  // In pure /swarm view, Swarm tab renders its own dedicated goal/overview strip;
+  // avoid showing a duplicate or empty Lead overview card unless Lead tasks/steps exist.
+  const isPureSwarmTab =
+    state.activeTab === 'swarm' && state.swarm?.found === true && state.active !== true;
+  const hasLeadActivity =
+    runningTasks.length > 0 || runningSubagents.length > 0 || stepList.length > 0;
+  if (isPureSwarmTab && !hasLeadActivity) {
+    return null;
+  }
+
   const shouldShow =
     state.active === true ||
     Boolean(state.goal) ||
     Boolean(state.currentFocus) ||
-    runningTasks.length > 0 ||
-    runningSubagents.length > 0 ||
-    stepList.length > 0;
+    hasLeadActivity;
   if (!shouldShow) return null;
 
   const rows = [];
@@ -1111,16 +1321,29 @@ function renderOverviewCard(tasks, subagents, steps) {
 function renderTabs(pendingCount, resolvedCount, taskCount, subagentCount, stepCount, hasRunning) {
   const tasksTabCount = taskCount + subagentCount + (taskCount === 0 ? stepCount : 0);
   const defs = [
-    { id: 'pending', label: '待决策', count: pendingCount, alert: pendingCount > 0, running: false },
-    { id: 'resolved', label: '已处理', count: resolvedCount, alert: false, running: false },
+    { id: 'pending', label: '待决策', count: pendingCount, alert: pendingCount > 0, running: false, pulsing: false },
+    { id: 'resolved', label: '已处理', count: resolvedCount, alert: false, running: false, pulsing: false },
     {
       id: 'tasks',
       label: '任务与成员',
       count: tasksTabCount,
       alert: false,
       running: hasRunning,
+      pulsing: false,
     },
   ];
+
+  const swarmStats = getSwarmSummaryStats();
+  if (swarmStats.found) {
+    defs.push({
+      id: 'swarm',
+      label: '蜂群',
+      count: swarmStats.active,
+      alert: false,
+      running: swarmStats.working > 0,
+      pulsing: swarmStats.working > 0,
+    });
+  }
 
   return el(
     'nav',
@@ -1134,12 +1357,18 @@ function renderTabs(pendingCount, resolvedCount, taskCount, subagentCount, stepC
           'aria-selected': state.activeTab === tab.id ? 'true' : 'false',
           className: `tab-btn${state.activeTab === tab.id ? ' is-active' : ''}`,
           onClick: () => {
+            if (tab.id !== 'swarm') {
+              stopSwarmReplay();
+            }
             state.activeTab = tab.id;
             state.userSelectedTab = true;
             render();
           },
         },
         [
+          tab.pulsing
+            ? el('span', { className: 'pulse-dot pulse-dot-subagent', 'aria-hidden': 'true' })
+            : null,
           tab.label,
           el('span', {
             className: `tab-count${tab.alert ? ' has-pending' : ''}${tab.running ? ' is-running' : ''}`,
@@ -1873,7 +2102,25 @@ function render() {
     );
   }
 
-  if (state.activeTab === 'pending') {
+  if (state.activeTab !== 'swarm') {
+    stopSwarmReplay();
+  }
+
+  if (state.activeTab === 'swarm' && state.swarm?.found === true) {
+    shell.appendChild(
+      renderSwarmTab(state, {
+        onStateChange: () => render(),
+        onJumpConversation: (convId) => jumpToConversation(convId),
+        onSendCoordinatorMessage: (text, coordConvId) =>
+          sendMessageToSwarmCoordinator(text, coordConvId),
+        onNotify: (msg, type) => showToast(msg, type),
+        canJumpConversation: canJumpToConversation(),
+        canSendMessage: canSendChatMessage(),
+        formatTime,
+        formatShortConversationId,
+      }),
+    );
+  } else if (state.activeTab === 'pending') {
     shell.appendChild(renderPendingTab(pendingItems));
   } else if (state.activeTab === 'resolved') {
     shell.appendChild(renderResolvedTab(resolvedItems));

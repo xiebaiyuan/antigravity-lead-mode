@@ -3,11 +3,15 @@ import test from 'node:test';
 import {
   applyConversationInput,
   applyStructuredPayloadState,
+  applySwarmPayloadState,
   buildActionToolArgs,
   buildRefreshToolArgs,
+  computeCircularGraphLayout,
   computeDataSignature,
+  computeSwarmReplayGraph,
   createInitialState,
   detectThemeFromColor,
+  filterSwarmMessages,
   formatReceiptAnswer,
   formatShortConversationId,
   getDraftAnswer,
@@ -950,4 +954,421 @@ test('inbox-state: Sidecar first-load auto-focuses tasks tab when 0 pending and 
     subagents: [{ conversationId: 'sub-1', status: 'running' }],
   });
   assert.equal(s4.activeTab, 'pending');
+});
+
+test('inbox-state: applySwarmPayloadState handles found/unchanged, pure-swarm auto-focus, Lead non-hijack, channel reset, and session reset', () => {
+  const s1 = createInitialState();
+  const s2 = createInitialState();
+  assert.equal(s1.swarm, null);
+  assert.equal(s1.swarmEtag, null);
+  assert.notStrictEqual(s1.swarmUi, s2.swarmUi);
+  assert.deepEqual(s1.swarmUi, {
+    subTab: 'members',
+    channel: 'all',
+    search: '',
+    senderFilter: null,
+    showKilled: false,
+    expandAllEdges: false,
+    hideInactiveGraph: false,
+    replayIndex: null,
+    highlightedSeq: null,
+  });
+
+  // 1. found: false on empty state -> changed: false
+  const noSwarmRes = applySwarmPayloadState(s1, {
+    found: false,
+    conversationId: 'conv-1',
+    swarmId: null,
+    member: null,
+  });
+  assert.deepEqual(noSwarmRes, { changed: false });
+  assert.equal(s1.swarm, null);
+  assert.equal(s1.activeTab, 'pending');
+
+  // 2. Pure /swarm session (active === false, 0 pending, 0 lead tasks) -> auto-switches to 'swarm'
+  applyStructuredPayloadState(s1, {
+    conversationId: 'conv-swarm-only',
+    active: false,
+    items: [],
+    tasks: [],
+    subagents: [],
+    steps: [],
+  });
+  const sigBeforeSwarm = computeDataSignature(s1);
+  const fullPayload = {
+    found: true,
+    unchanged: false,
+    etag: 'etag-1',
+    conversationId: 'conv-swarm-only',
+    swarmId: 'conv-swarm-only',
+    member: 'coordinator',
+    title: '重构蜂群',
+    head: 2,
+    totalMessages: 2,
+    truncated: false,
+    channels: [
+      { name: 'main', topic: '', archived: false, messageCount: 1 },
+      { name: 'design', topic: '架构讨论', archived: false, messageCount: 1 },
+    ],
+    overview: { source: 'plan', goalTitle: '完成前后端联调', threads: [] },
+    counts: { working: 1, waiting: 1, killed: 0, total: 2, active: 2 },
+    members: [
+      { name: 'coordinator', role: 'coordinator', status: 'waiting', isSelf: true },
+      { name: 'fe', role: 'worker', status: 'working', isSelf: false },
+    ],
+    messages: [
+      { seq: 1, agent: 'coordinator', channel: 'main', text: '@fe 开工', mentions: ['fe'], all: false, isControl: false },
+      { seq: 2, agent: 'fe', channel: 'design', text: '@coordinator 收到', mentions: ['coordinator'], all: false, isControl: false },
+    ],
+    edges: [{ from: 'coordinator', to: 'fe', count: 1, direct: 1, viaAll: 0 }],
+  };
+
+  const applyRes = applySwarmPayloadState(s1, fullPayload);
+  assert.deepEqual(applyRes, { changed: true });
+  assert.equal(s1.activeTab, 'swarm', 'pure /swarm session must auto-focus swarm tab');
+  assert.equal(s1.swarmEtag, 'etag-1');
+  assert.equal(s1.swarm?.title, '重构蜂群');
+  assert.notEqual(computeDataSignature(s1), sigBeforeSwarm, 'computeDataSignature must react to swarmEtag');
+
+  // Transient swarmUi mutations must NOT alter computeDataSignature
+  const sigWithSwarm = computeDataSignature(s1);
+  s1.swarmUi.channel = 'design';
+  s1.swarmUi.senderFilter = 'fe';
+  s1.swarmUi.replayIndex = 1;
+  s1.swarmUi.highlightedSeq = 2;
+  assert.equal(computeDataSignature(s1), sigWithSwarm);
+
+  // 3. unchanged: true preserves snapshot, updates etag, returns changed: false
+  const unchangedRes = applySwarmPayloadState(s1, {
+    found: true,
+    unchanged: true,
+    etag: 'etag-1',
+    conversationId: 'conv-swarm-only',
+    swarmId: 'conv-swarm-only',
+    member: 'coordinator',
+  });
+  assert.deepEqual(unchangedRes, { changed: false });
+  assert.equal(s1.swarm?.title, '重构蜂群');
+  assert.equal(s1.swarmUi.channel, 'design');
+
+  // 4. Channel disappears on next snapshot -> channel resets back to 'all'
+  applySwarmPayloadState(s1, {
+    ...fullPayload,
+    etag: 'etag-2',
+    channels: [{ name: 'main', topic: '', archived: false, messageCount: 2 }],
+  });
+  assert.equal(s1.swarmEtag, 'etag-2');
+  assert.equal(s1.swarmUi.channel, 'all');
+  assert.notEqual(computeDataSignature(s1), sigWithSwarm);
+
+  // 5. found: false while on 'swarm' tab -> switches back to 'tasks' (when tasks exist) or 'pending'
+  s1.tasks = [{ id: 'task-1', status: 'in_progress' }];
+  const clearToTasks = applySwarmPayloadState(s1, { found: false });
+  assert.deepEqual(clearToTasks, { changed: true });
+  assert.equal(s1.swarm, null);
+  assert.equal(s1.swarmEtag, null);
+  assert.equal(s1.activeTab, 'tasks');
+
+  // And when no tasks/subagents/steps -> switches back to 'pending'
+  s1.tasks = [];
+  s1.activeTab = 'swarm';
+  applySwarmPayloadState(s1, { found: false });
+  assert.equal(s1.activeTab, 'pending');
+
+  // 6. Lead already active (active === true) -> applySwarmPayloadState must NOT hijack activeTab
+  const leadActiveState = createInitialState();
+  applyStructuredPayloadState(leadActiveState, {
+    conversationId: 'conv-lead-and-swarm',
+    active: true,
+    items: [],
+    tasks: [],
+    subagents: [],
+    steps: [],
+  });
+  assert.equal(leadActiveState.activeTab, 'pending');
+  applySwarmPayloadState(leadActiveState, fullPayload);
+  assert.equal(leadActiveState.activeTab, 'pending', 'active Lead session must not have tab hijacked');
+  assert.equal(leadActiveState.swarm?.found, true);
+
+  // 7. userSelectedTab === true prevents auto-switching even in pure /swarm
+  const manualTabState = createInitialState();
+  manualTabState.userSelectedTab = true;
+  manualTabState.activeTab = 'resolved';
+  applySwarmPayloadState(manualTabState, fullPayload);
+  assert.equal(manualTabState.activeTab, 'resolved');
+
+  // 8. Session switch via applyConversationInput resets swarm, swarmEtag, and session-scoped swarmUi
+  const switchState = createInitialState();
+  applyConversationInput(switchState, 'conv-sw-a');
+  applySwarmPayloadState(switchState, fullPayload);
+  switchState.swarmUi.channel = 'design';
+  switchState.swarmUi.senderFilter = 'fe';
+  switchState.swarmUi.replayIndex = 1;
+  switchState.swarmUi.highlightedSeq = 2;
+  switchState.swarmUi.showKilled = true; // display pref preserved
+  applyConversationInput(switchState, 'conv-sw-b');
+  assert.equal(switchState.swarm, null);
+  assert.equal(switchState.swarmEtag, null);
+  assert.equal(switchState.swarmUi.channel, 'all');
+  assert.equal(switchState.swarmUi.senderFilter, null);
+  assert.equal(switchState.swarmUi.replayIndex, null);
+  assert.equal(switchState.swarmUi.highlightedSeq, null);
+  assert.equal(switchState.swarmUi.showKilled, true);
+});
+
+test('inbox-state: filterSwarmMessages filters control messages, channel, sender, and keyword (agent/text/#seq)', () => {
+  const msgs = [
+    { seq: 1, agent: 'coordinator', channel: 'main', text: '任务分配给 @parser', isControl: false },
+    { seq: 2, agent: 'system', channel: 'main', text: 'joined swarm', isControl: true },
+    { seq: 3, agent: 'parser', channel: 'backend', text: '完成 AST 解析，见 #1', isControl: false },
+    { seq: 4, agent: 'reviewer', text: 'LGTM on parser output', isControl: false }, // omitted channel -> defaults to 'main'
+    { seq: 12, agent: 'tester', channel: 'backend', text: '全部单测通过', isControl: false },
+  ];
+
+  // Default hides control messages
+  assert.deepEqual(
+    filterSwarmMessages(msgs).map((m) => m.seq),
+    [1, 3, 4, 12],
+  );
+  assert.deepEqual(
+    filterSwarmMessages(msgs, { includeControl: true }).map((m) => m.seq),
+    [1, 2, 3, 4, 12],
+  );
+
+  // Channel filtering (omitted channel counts as 'main')
+  assert.deepEqual(
+    filterSwarmMessages(msgs, { channel: 'main' }).map((m) => m.seq),
+    [1, 4],
+  );
+  assert.deepEqual(
+    filterSwarmMessages(msgs, { channel: 'backend' }).map((m) => m.seq),
+    [3, 12],
+  );
+
+  // Sender filtering
+  assert.deepEqual(
+    filterSwarmMessages(msgs, { sender: 'parser' }).map((m) => m.seq),
+    [3],
+  );
+
+  // Keyword matching: agent, text (case-insensitive), and #<seq>
+  assert.deepEqual(
+    filterSwarmMessages(msgs, { search: 'REVIEWER' }).map((m) => m.seq),
+    [4],
+  );
+  assert.deepEqual(
+    filterSwarmMessages(msgs, { search: 'ast' }).map((m) => m.seq),
+    [3],
+  );
+  assert.deepEqual(
+    filterSwarmMessages(msgs, { search: '#12' }).map((m) => m.seq),
+    [12],
+  );
+  // '#1' matches #1 directly, #12 (prefix), and #3 whose text references '#1'
+  assert.deepEqual(
+    filterSwarmMessages(msgs, { search: '#1' }).map((m) => m.seq),
+    [1, 3, 12],
+  );
+
+  // Combined filters & invalid inputs
+  assert.deepEqual(
+    filterSwarmMessages(msgs, { channel: 'backend', sender: 'tester', search: '单测' }).map((m) => m.seq),
+    [12],
+  );
+  assert.deepEqual(filterSwarmMessages(null), []);
+});
+
+test('inbox-state: computeSwarmReplayGraph supports full & maxSeq replay, expandAll, hideInactive, and activeEdge marking', () => {
+  const members = [
+    { name: 'coordinator', role: 'coordinator', status: 'waiting', isRoleWorker: false },
+    { name: 'parser', role: 'worker', status: 'working', isRoleWorker: false },
+    { name: 'tester', role: 'worker', status: 'waiting', isRoleWorker: false },
+    { name: 'ghost', role: 'worker', status: 'killed', isRoleWorker: false },
+    { name: 'early-done', role: 'worker', status: 'killed', isRoleWorker: false },
+    { name: 'narrator', role: 'narrator', status: 'waiting', isRoleWorker: true },
+  ];
+
+  const messages = [
+    { seq: 1, agent: 'coordinator', mentions: ['parser'], all: false, isControl: false, text: '@parser 开始' },
+    { seq: 2, agent: 'system', mentions: ['parser'], all: false, isControl: true, text: 'control ignored' },
+    { seq: 3, agent: 'coordinator', mentions: [], all: true, isControl: false, text: '@all 同步进度' },
+    { seq: 4, agent: 'parser', mentions: ['coordinator', 'tester'], all: false, isControl: false, text: '@coordinator @tester 好了' },
+    { seq: 5, agent: 'early-done', mentions: ['coordinator'], all: false, isControl: false, text: '@coordinator 我先收尾' },
+  ];
+
+  // 1. Full graph, expandAll = false, hideInactive = false
+  const fullCollapsed = computeSwarmReplayGraph(members, messages, {
+    maxSeq: null,
+    expandAll: false,
+    hideInactive: false,
+  });
+  assert.equal(fullCollapsed.activeSeq, null);
+  assert.equal(fullCollapsed.activeMessage, null);
+  // Silent narrator is excluded, killed members remain when hideInactive = false
+  assert.equal(fullCollapsed.nodes.some((n) => n.name === 'narrator'), false);
+  assert.equal(fullCollapsed.nodes.some((n) => n.name === 'ghost'), true);
+  // coordinator allPosts badge count = 1, and only direct > 0 edges exist
+  const coordNode = fullCollapsed.nodes.find((n) => n.name === 'coordinator');
+  assert.equal(coordNode?.allPosts, 1);
+  assert.equal(fullCollapsed.edges.every((e) => e.direct > 0 && !e.isAllOnly && !e.isActive), true);
+  assert.equal(
+    fullCollapsed.edges.some((e) => e.from === 'coordinator' && e.to === 'tester'),
+    false,
+    '@all edge coordinator->tester must be hidden when expandAll=false',
+  );
+  // coordinator->parser had 1 direct mention and 1 viaAll; with expandAll=false count === direct (1)
+  const coordToParserCollapsed = fullCollapsed.edges.find(
+    (e) => e.from === 'coordinator' && e.to === 'parser',
+  );
+  assert.equal(coordToParserCollapsed?.direct, 1);
+  assert.equal(coordToParserCollapsed?.viaAll, 1);
+  assert.equal(coordToParserCollapsed?.count, 1);
+
+  // 2. Full graph, expandAll = true -> exposes dashed @all edges and sums count = direct + viaAll
+  const fullExpanded = computeSwarmReplayGraph(members, messages, {
+    maxSeq: null,
+    expandAll: true,
+    hideInactive: false,
+  });
+  const coordToParserExpanded = fullExpanded.edges.find(
+    (e) => e.from === 'coordinator' && e.to === 'parser',
+  );
+  assert.equal(coordToParserExpanded?.count, 2);
+  assert.equal(coordToParserExpanded?.isAllOnly, false);
+
+  const coordToTesterExpanded = fullExpanded.edges.find(
+    (e) => e.from === 'coordinator' && e.to === 'tester',
+  );
+  assert.ok(coordToTesterExpanded, 'expandAll=true must emit @all-only edge coordinator->tester');
+  assert.equal(coordToTesterExpanded.direct, 0);
+  assert.equal(coordToTesterExpanded.viaAll, 1);
+  assert.equal(coordToTesterExpanded.count, 1);
+  assert.equal(coordToTesterExpanded.isAllOnly, true);
+
+  // 3. hideInactive = true filters out killed member with zero posts & zero mentions ('ghost'),
+  //    while keeping killed member 'early-done' who posted at seq 5
+  const filteredFull = computeSwarmReplayGraph(members, messages, {
+    maxSeq: null,
+    expandAll: false,
+    hideInactive: true,
+  });
+  assert.equal(filteredFull.nodes.some((n) => n.name === 'ghost'), false);
+  assert.equal(filteredFull.nodes.some((n) => n.name === 'early-done'), true);
+
+  // 4. Time-travel replay at maxSeq = 4 -> excludes seq 5 ('early-done' not spoken yet!),
+  //    marks edges emitted by seq 4 (parser->coordinator, parser->tester) as isActive
+  const replayAt4 = computeSwarmReplayGraph(members, messages, {
+    maxSeq: 4,
+    expandAll: false,
+    hideInactive: true,
+  });
+  assert.equal(replayAt4.activeSeq, 4);
+  assert.equal(replayAt4.activeMessage?.seq, 4);
+  assert.equal(replayAt4.nodes.some((n) => n.name === 'early-done'), false, 'early-done had no activity <= seq 4');
+  assert.equal(
+    replayAt4.edges.some((e) => e.from === 'early-done'),
+    false,
+    'edges from seq > maxSeq must not exist at maxSeq = 4',
+  );
+  const activeEdgesAt4 = replayAt4.edges.filter((e) => e.isActive);
+  assert.deepEqual(
+    activeEdgesAt4.map((e) => `${e.from}->${e.to}`).sort(),
+    ['parser->coordinator', 'parser->tester'],
+  );
+  assert.equal(
+    replayAt4.nodes.find((n) => n.name === 'parser')?.isActiveSender,
+    true,
+  );
+  assert.equal(
+    replayAt4.nodes.find((n) => n.name === 'tester')?.isActiveTarget,
+    true,
+  );
+
+  // 5. Replay at maxSeq = 5 with hideInactive = true preserves active killed sender 'early-done' and marks its edge active
+  const replayAt5 = computeSwarmReplayGraph(members, messages, {
+    maxSeq: 5,
+    expandAll: false,
+    hideInactive: true,
+  });
+  assert.equal(replayAt5.nodes.some((n) => n.name === 'early-done'), true);
+  assert.deepEqual(
+    replayAt5.edges.filter((e) => e.isActive).map((e) => `${e.from}->${e.to}`),
+    ['early-done->coordinator'],
+  );
+
+  // 6. Replay at seq 3 (@all) with expandAll = true marks all @all broadcast edges as isActive
+  const replayAt3Expanded = computeSwarmReplayGraph(members, messages, {
+    maxSeq: 3,
+    expandAll: true,
+    hideInactive: true,
+  });
+  const activeAt3 = replayAt3Expanded.edges.filter((e) => e.isActive);
+  assert.deepEqual(
+    activeAt3.map((e) => `${e.from}->${e.to}`).sort(),
+    ['coordinator->parser', 'coordinator->tester'],
+  );
+});
+
+test('inbox-state: computeCircularGraphLayout produces finite in-bounds coordinates for all graph sizes', () => {
+  assert.deepEqual(computeCircularGraphLayout([]), []);
+  assert.deepEqual(computeCircularGraphLayout(null), []);
+
+  const W = 340;
+  const H = 240;
+
+  // Single node -> centered
+  const single = computeCircularGraphLayout([{ name: 'coordinator', role: 'coordinator' }], {
+    width: W,
+    height: H,
+  });
+  assert.equal(single.length, 1);
+  assert.equal(single[0].x, W / 2);
+  assert.equal(single[0].y, H / 2);
+
+  // 2 nodes, 3 nodes, 5 nodes (with coordinator), and 4 nodes (without coordinator)
+  const cases = [
+    [
+      { name: 'coordinator', role: 'coordinator' },
+      { name: 'fe', role: 'worker' },
+    ],
+    [
+      { name: 'coordinator', role: 'coordinator' },
+      { name: 'fe', role: 'worker' },
+      { name: 'be', role: 'worker' },
+    ],
+    [
+      { name: 'coordinator', role: 'coordinator' },
+      { name: 'fe', role: 'worker' },
+      { name: 'be', role: 'worker' },
+      { name: 'qa', role: 'worker' },
+      { name: 'docs', role: 'worker' },
+    ],
+    [
+      { name: 'alpha', role: 'worker' },
+      { name: 'beta', role: 'worker' },
+      { name: 'gamma', role: 'worker' },
+      { name: 'delta', role: 'worker' },
+    ],
+  ];
+
+  for (const group of cases) {
+    const laidOut = computeCircularGraphLayout(group, { width: W, height: H });
+    assert.equal(laidOut.length, group.length);
+
+    const coords = new Set();
+    for (const node of laidOut) {
+      assert.ok(Number.isFinite(node.x) && Number.isFinite(node.y), 'coordinates must be finite');
+      assert.ok(node.x > 0 && node.x < W, `x=${node.x} must stay within (0, ${W})`);
+      assert.ok(node.y > 0 && node.y < H, `y=${node.y} must stay within (0, ${H})`);
+      const key = `${node.x},${node.y}`;
+      assert.equal(coords.has(key), false, `duplicate coordinate ${key} detected`);
+      coords.add(key);
+    }
+  }
+
+  // 5-node layout places coordinator at exact center
+  const star = computeCircularGraphLayout(cases[2], { width: W, height: H });
+  const centerCoord = star.find((n) => n.name === 'coordinator');
+  assert.equal(centerCoord.x, W / 2);
+  assert.equal(centerCoord.y, H / 2);
 });
