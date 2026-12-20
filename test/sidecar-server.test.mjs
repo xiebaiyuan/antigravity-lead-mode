@@ -10,6 +10,7 @@ import {
   MAX_REQUEST_BODY_BYTES,
   SIDECAR_ID,
   SIDECAR_OPEN_PANEL_LINK,
+  createDefaultAgentApiRunner,
   getFallbackPreloadJs,
   injectPreloadScript,
   loadPreloadJs,
@@ -23,6 +24,7 @@ import {
   clearSidecarPanelStatus,
   getSidecarPanelStatusPath,
   isPidDead,
+  readJsonSafe,
   readRunningSidecarPanel,
   writeSidecarPanelStatus,
 } from '../lib/state.mjs';
@@ -92,10 +94,28 @@ test('sidecar env resolution: resolveSidecarAppDataDir & resolveSidecarDataDir p
       path.join(path.resolve(brainAppData), 'plugin_data', 'antigravity-lead-mode'),
     );
 
-    // 3. ANTIGRAVITY_APP_DATA_DIR takes precedence over ANTIGRAVITY_EXECUTABLE_DATA_DIR
+    // 3. ANTIGRAVITY_SIDECAR_APP_DATA_DIR > ANTIGRAVITY_APP_DATA_DIR > ANTIGRAVITY_EXECUTABLE_DATA_DIR
+    const explicitSidecarAppData = path.join(tmpRoot, 'explicit-sidecar-app-data');
     const explicitAppData = path.join(tmpRoot, 'explicit-app-data');
     assert.equal(
       resolveSidecarAppDataDir({
+        ANTIGRAVITY_SIDECAR_APP_DATA_DIR: explicitSidecarAppData,
+        ANTIGRAVITY_APP_DATA_DIR: explicitAppData,
+        ANTIGRAVITY_EXECUTABLE_DATA_DIR: execDataDir,
+      }),
+      path.resolve(explicitSidecarAppData),
+    );
+    assert.equal(
+      resolveSidecarDataDir({
+        ANTIGRAVITY_SIDECAR_APP_DATA_DIR: explicitSidecarAppData,
+        ANTIGRAVITY_APP_DATA_DIR: explicitAppData,
+        ANTIGRAVITY_EXECUTABLE_DATA_DIR: execDataDir,
+      }),
+      path.join(path.resolve(explicitSidecarAppData), 'plugin_data', 'antigravity-lead-mode'),
+    );
+    assert.equal(
+      resolveSidecarAppDataDir({
+        ANTIGRAVITY_SIDECAR_APP_DATA_DIR: '${ANTIGRAVITY_SIDECAR_APP_DATA_DIR}',
         ANTIGRAVITY_APP_DATA_DIR: explicitAppData,
         ANTIGRAVITY_EXECUTABLE_DATA_DIR: execDataDir,
       }),
@@ -431,7 +451,23 @@ test('sidecar HTTP server: HTML injection, /preload.js, /healthz, token auth, to
     assert.equal(newConvRes.status, 200);
     const newConvJson = await newConvRes.json();
     assert.deepEqual(newConvJson.forwardedArgs, ['new-conversation', '--model', 'pro', '启动新会话']);
-    assert.equal(agentApiCalls.length, 3);
+
+    const newConvTitledRes = await fetch(`${serverInfo.url}/_sidecar/new-conversation`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': token },
+      body: JSON.stringify({ message: '启动带标题会话', title: '并行研发', model: 'flash' }),
+    });
+    assert.equal(newConvTitledRes.status, 200);
+    const newConvTitledJson = await newConvTitledRes.json();
+    assert.deepEqual(newConvTitledJson.forwardedArgs, [
+      'new-conversation',
+      '--model',
+      'flash',
+      '--title',
+      '并行研发',
+      '启动带标题会话',
+    ]);
+    assert.equal(agentApiCalls.length, 4);
   } finally {
     await serverInfo.close();
     ws.cleanup();
@@ -576,8 +612,9 @@ test('sidecar lifecycle: sidecar-panel.json, openPanel in MCP tools & PreInvocat
   }
 });
 
-test('sidecar subprocess: sidecars/lead_panel/main.mjs starts, answers /healthz, and cleans up on SIGTERM', async () => {
+test('sidecar subprocess: sidecars/lead_panel/main.mjs starts, answers /healthz, and cleans up gracefully on POSIX SIGTERM / Windows stdin end', async () => {
   const ws = createTempWorkspace('lead-sidecar-subproc-');
+  const isWin = process.platform === 'win32';
   const child = spawn(process.execPath, [SIDECAR_MAIN_SCRIPT], {
     cwd: path.dirname(SIDECAR_MAIN_SCRIPT),
     env: {
@@ -586,8 +623,9 @@ test('sidecar subprocess: sidecars/lead_panel/main.mjs starts, answers /healthz,
       ANTIGRAVITY_APP_DATA_DIR: ws.appDataDir,
       ANTIGRAVITY_SIDECAR_WEB_PORT: '0',
       ANTIGRAVITY_SIDECAR_UI_TOKEN: 'subproc-token',
+      ...(isWin ? { LEAD_MODE_SIDECAR_EXIT_ON_STDIN_END: '1' } : {}),
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: [isWin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
 
   try {
@@ -632,14 +670,276 @@ test('sidecar subprocess: sidecars/lead_panel/main.mjs starts, answers /healthz,
     const exitPromise = new Promise((resolve) => {
       child.once('exit', (code, signal) => resolve({ code, signal }));
     });
-    child.kill('SIGTERM');
+    if (isWin) {
+      child.stdin.end();
+    } else {
+      child.kill('SIGTERM');
+    }
     const exitInfo = await exitPromise;
-    assert.equal(exitInfo.code, 0, `expected graceful exit 0, got code=${exitInfo.code} signal=${exitInfo.signal} stderr=${stderr}`);
-    assert.equal(fs.existsSync(getSidecarPanelStatusPath(ws.dataDir)), false, 'SIGTERM must clean up sidecar-panel.json');
+    assert.equal(
+      exitInfo.code,
+      0,
+      `expected graceful exit 0, got code=${exitInfo.code} signal=${exitInfo.signal} stderr=${stderr}`,
+    );
+    assert.equal(
+      fs.existsSync(getSidecarPanelStatusPath(ws.dataDir)),
+      false,
+      'graceful shutdown must clean up sidecar-panel.json',
+    );
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill('SIGKILL');
     }
+    ws.cleanup();
+  }
+});
+
+test('sidecar subprocess: LEAD_MODE_SIDECAR_EXIT_ON_STDIN_END=1 exits gracefully on stdin end across platforms and hard-kill dead PID degrades safely', async () => {
+  const ws = createTempWorkspace('lead-sidecar-stdin-exit-');
+  const spawnSidecar = (extraEnv = {}, stdinMode = 'pipe') => {
+    const child = spawn(process.execPath, [SIDECAR_MAIN_SCRIPT], {
+      cwd: path.dirname(SIDECAR_MAIN_SCRIPT),
+      env: {
+        ...process.env,
+        LEAD_MODE_DATA_DIR: ws.dataDir,
+        ANTIGRAVITY_APP_DATA_DIR: ws.appDataDir,
+        ANTIGRAVITY_SIDECAR_WEB_PORT: '0',
+        ANTIGRAVITY_SIDECAR_UI_TOKEN: 'stdin-exit-token',
+        ...extraEnv,
+      },
+      stdio: [stdinMode, 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (c) => {
+      stderr += c;
+    });
+    const ready = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Timeout waiting for sidecar (stdout=${stdout}, stderr=${stderr})`));
+      }, 5000);
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk;
+        const m = stdout.match(/\[lead-panel-sidecar\] listening on 127\.0\.0\.1:(\d+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(Number(m[1]));
+        }
+      });
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Sidecar exited early (code=${code}, stderr=${stderr})`));
+      });
+    });
+    return { child, ready, getStderr: () => stderr };
+  };
+
+  let proc1 = null;
+  let proc2 = null;
+  try {
+    // 1. Cross-platform stdin end graceful exit when LEAD_MODE_SIDECAR_EXIT_ON_STDIN_END=1
+    proc1 = spawnSidecar({ LEAD_MODE_SIDECAR_EXIT_ON_STDIN_END: '1' }, 'pipe');
+    const port1 = await proc1.ready;
+    assert.ok(port1 > 0);
+    assert.equal(readRunningSidecarPanel(ws.dataDir).running, true);
+
+    const exit1Promise = new Promise((resolve) => {
+      proc1.child.once('exit', (code, signal) => resolve({ code, signal }));
+    });
+    proc1.child.stdin.end();
+    const exit1 = await exit1Promise;
+    assert.equal(
+      exit1.code,
+      0,
+      `expected stdin end graceful exit 0, got code=${exit1.code} signal=${exit1.signal} stderr=${proc1.getStderr()}`,
+    );
+    assert.equal(fs.existsSync(getSidecarPanelStatusPath(ws.dataDir)), false);
+
+    // 2. Hard termination (SIGKILL on POSIX / TerminateProcess on Windows) leaves stale file -> readRunningSidecarPanel detects dead PID
+    proc2 = spawnSidecar({}, 'ignore');
+    const port2 = await proc2.ready;
+    assert.ok(port2 > 0);
+    assert.equal(readRunningSidecarPanel(ws.dataDir).pid, proc2.child.pid);
+
+    const exit2Promise = new Promise((resolve) => {
+      proc2.child.once('exit', (code, signal) => resolve({ code, signal }));
+    });
+    proc2.child.kill(process.platform === 'win32' ? 'SIGTERM' : 'SIGKILL');
+    await exit2Promise;
+    assert.deepEqual(readRunningSidecarPanel(ws.dataDir), { running: false, link: null });
+  } finally {
+    for (const proc of [proc1, proc2]) {
+      if (proc && proc.child.exitCode === null && proc.child.signalCode === null) {
+        proc.child.kill('SIGKILL');
+      }
+    }
+    ws.cleanup();
+  }
+});
+
+test('sidecar multi-instance registry: locked sidecar-panel.json tracks multiple live windows, prunes dead PIDs, and supports legacy format', async () => {
+  const ws = createTempWorkspace('lead-sidecar-multi-inst-');
+  const statusPath = getSidecarPanelStatusPath(ws.dataDir);
+  const liveChild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+    stdio: 'ignore',
+  });
+  const exitedChild = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { encoding: 'utf8' });
+  const deadPid = exitedChild.pid;
+
+  try {
+    assert.ok(Number.isInteger(liveChild.pid) && liveChild.pid > 0);
+    assert.equal(isPidDead(liveChild.pid), false);
+    assert.equal(isPidDead(deadPid), true);
+
+    // 1. Legacy single-record sidecar-panel.json (no instances array) stays backward compatible
+    fs.writeFileSync(
+      statusPath,
+      JSON.stringify({
+        sidecarId: SIDECAR_ID,
+        viewPath: '/',
+        title: 'Lead 看板',
+        link: SIDECAR_OPEN_PANEL_LINK,
+        pid: process.pid,
+        port: 41001,
+        startedAt: '2026-12-16T10:00:00Z',
+      }),
+      'utf8',
+    );
+    const legacyRead = readRunningSidecarPanel(ws.dataDir);
+    assert.equal(legacyRead.running, true);
+    assert.equal(legacyRead.pid, process.pid);
+    assert.equal(legacyRead.port, 41001);
+    assert.equal(legacyRead.instances.length, 1);
+
+    // 2. Register dead PID then two live instances -> dead PID pruned when live instance writes
+    writeSidecarPanelStatus({ pid: deadPid, port: 40999 }, ws.dataDir);
+    writeSidecarPanelStatus({ pid: process.pid, port: 41001, startedAt: '2026-12-16T10:01:00Z' }, ws.dataDir);
+    writeSidecarPanelStatus({ pid: liveChild.pid, port: 41002, startedAt: '2026-12-16T10:02:00Z' }, ws.dataDir);
+
+    const onDisk = readJsonSafe(statusPath, null);
+    assert.equal(onDisk.pid, liveChild.pid);
+    assert.equal(onDisk.port, 41002);
+    assert.deepEqual(
+      onDisk.instances.map((i) => ({ pid: i.pid, port: i.port })),
+      [
+        { pid: process.pid, port: 41001 },
+        { pid: liveChild.pid, port: 41002 },
+      ],
+    );
+
+    const bothRunning = readRunningSidecarPanel(ws.dataDir);
+    assert.equal(bothRunning.running, true);
+    assert.equal(bothRunning.pid, liveChild.pid);
+    assert.equal(bothRunning.port, 41002);
+    assert.equal(bothRunning.instances.length, 2);
+
+    // 3. Close instance 2 -> instance 1 remains running and becomes top-level active record
+    assert.equal(clearSidecarPanelStatus(liveChild.pid, ws.dataDir), true);
+    assert.ok(fs.existsSync(statusPath), 'file must remain while instance 1 is alive');
+    const afterClose2 = readRunningSidecarPanel(ws.dataDir);
+    assert.equal(afterClose2.running, true);
+    assert.equal(afterClose2.pid, process.pid);
+    assert.equal(afterClose2.port, 41001);
+    assert.equal(afterClose2.instances.length, 1);
+
+    // 4. Close instance 1 -> last alive instance removed, file deleted
+    assert.equal(clearSidecarPanelStatus(process.pid, ws.dataDir), true);
+    assert.equal(fs.existsSync(statusPath), false, 'file must be removed after last instance closes');
+    assert.deepEqual(readRunningSidecarPanel(ws.dataDir), { running: false, link: null });
+  } finally {
+    if (liveChild.exitCode === null && liveChild.signalCode === null) {
+      liveChild.kill('SIGKILL');
+    }
+    ws.cleanup();
+  }
+});
+
+test('sidecar async agentapi runner: non-blocking HTTP during execution, timeout kills hung command, and invalid JSON reports clean error', async () => {
+  const ws = createTempWorkspace('lead-sidecar-agentapi-');
+  const token = 'async-agentapi-token';
+  const fakeScriptDir = path.join(ws.root, 'fake-bin');
+  fs.mkdirSync(fakeScriptDir, { recursive: true });
+  // Cross-platform fake `agentapi` script executed as `node agentapi <subcmd> ...` via ANTIGRAVITY_AGENTAPI_EXE=process.execPath
+  fs.writeFileSync(
+    path.join(fakeScriptDir, 'agentapi'),
+    `const msg = process.argv[process.argv.length - 1] || '';
+if (msg === 'HANG') {
+  setTimeout(() => { process.stdout.write('{"late":true}'); }, 5000);
+} else if (msg === 'BAD_JSON') {
+  process.stdout.write('{broken-json-output');
+} else if (msg === 'SLOW_OK') {
+  setTimeout(() => { process.stdout.write(JSON.stringify({ ok: true, msg })); }, 120);
+} else {
+  process.stdout.write(JSON.stringify({ ok: true, argv: process.argv.slice(2) }));
+}
+`,
+    'utf8',
+  );
+
+  const serverInfo = await startSidecarServer({
+    port: 0,
+    token,
+    dataDir: ws.dataDir,
+    appDataDir: ws.appDataDir,
+    agentApiTimeoutMs: 250,
+    agentApiCwd: fakeScriptDir,
+    env: {
+      LEAD_MODE_DATA_DIR: ws.dataDir,
+      ANTIGRAVITY_APP_DATA_DIR: ws.appDataDir,
+      ANTIGRAVITY_AGENTAPI_EXE: process.execPath,
+      PLUGIN_ROOT,
+    },
+  });
+
+  try {
+    // 1. Async non-blocking: /healthz answers quickly while SLOW_OK agentapi is running
+    const slowReq = fetch(`${serverInfo.url}/_sidecar/send-message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': token },
+      body: JSON.stringify({ conversationId: 'conv-1', message: 'SLOW_OK' }),
+    });
+    const healthStart = Date.now();
+    const healthRes = await fetch(`${serverInfo.url}/healthz`);
+    const healthElapsed = Date.now() - healthStart;
+    assert.equal(healthRes.status, 200);
+    assert.ok(healthElapsed < 2000, `expected non-blocking /healthz, took ${healthElapsed}ms`);
+
+    const slowRes = await slowReq;
+    assert.equal(slowRes.status, 200);
+    assert.deepEqual(await slowRes.json(), { ok: true, msg: 'SLOW_OK' });
+
+    // 2. Hung agentapi times out after configured timeoutMs and returns HTTP 500 with timeout message
+    const hangRes = await fetch(`${serverInfo.url}/_sidecar/send-message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': token },
+      body: JSON.stringify({ conversationId: 'conv-1', message: 'HANG' }),
+    });
+    assert.equal(hangRes.status, 500);
+    const hangJson = await hangRes.json();
+    assert.match(hangJson.error, /timed out/i);
+
+    // 3. Invalid JSON stdout returns clean HTTP 500 error instead of crashing server
+    const badJsonRes = await fetch(`${serverInfo.url}/_sidecar/send-message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': token },
+      body: JSON.stringify({ conversationId: 'conv-1', message: 'BAD_JSON' }),
+    });
+    assert.equal(badJsonRes.status, 500);
+    const badJson = await badJsonRes.json();
+    assert.match(badJson.error, /invalid JSON/i);
+
+    // 4. Direct createDefaultAgentApiRunner smoke check
+    const runner = createDefaultAgentApiRunner(
+      { ANTIGRAVITY_AGENTAPI_EXE: process.execPath },
+      { timeoutMs: 2000, cwd: fakeScriptDir },
+    );
+    const directRes = await runner(['send-message', 'conv-1', 'HELLO']);
+    assert.equal(directRes.ok, true);
+    assert.deepEqual(directRes.argv, ['send-message', 'conv-1', 'HELLO']);
+  } finally {
+    await serverInfo.close();
     ws.cleanup();
   }
 });

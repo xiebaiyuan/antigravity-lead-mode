@@ -1,7 +1,10 @@
 import {
+  DEFAULT_SWARM_TAIL_LIMIT,
+  MAX_SWARM_TAIL_LIMIT,
   computeCircularGraphLayout,
   computeSwarmReplayGraph,
   filterSwarmMessages,
+  resolveReplayPosition,
 } from './inbox-state.mjs';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -285,7 +288,7 @@ function renderSwarmOverviewStrip(state, swarm, callbacks) {
         onClick: () => {
           if (state.swarmUi.channel !== 'all') {
             state.swarmUi.channel = 'all';
-            state.swarmUi.replayIndex = null;
+            state.swarmUi.replaySeq = null;
             stopSwarmReplay();
             callbacks.onStateChange();
           }
@@ -304,7 +307,7 @@ function renderSwarmOverviewStrip(state, swarm, callbacks) {
           onClick: () => {
             if (state.swarmUi.channel !== ch.name) {
               state.swarmUi.channel = ch.name;
-              state.swarmUi.replayIndex = null;
+              state.swarmUi.replaySeq = null;
               stopSwarmReplay();
               callbacks.onStateChange();
             }
@@ -374,6 +377,7 @@ function renderMemberCard(state, member, callbacks) {
   const status = member.status || 'waiting';
   const isWorking = status === 'working';
   const isKilled = status === 'killed';
+  const isStuck = member.stuck === true;
   const hasFailure = Boolean(member.failure && typeof member.failure === 'object');
   const convId =
     typeof member.conversationId === 'string' && member.conversationId.trim()
@@ -403,6 +407,13 @@ function renderMemberCard(state, member, callbacks) {
       : null,
     roleLabel && member.role !== 'worker'
       ? el('span', { className: 'badge badge-info swarm-badge-xs', textContent: roleLabel })
+      : null,
+    isStuck
+      ? el('span', {
+          className: 'badge badge-stuck swarm-badge-xs',
+          title: '该成员长时间无新输出，可能已卡住',
+          textContent: '可能卡住',
+        })
       : null,
     member.model
       ? el('span', {
@@ -469,7 +480,7 @@ function renderMemberCard(state, member, callbacks) {
       }),
     );
   }
-  const lastTime = callbacks.formatTime(member.lastPostTime);
+  const lastTime = callbacks.formatTime(member.lastPostTimeMs ?? member.lastPostTime);
   if (lastTime || member.lastPostSeq) {
     const postInfo = [
       member.lastPostSeq ? `#${member.lastPostSeq}` : '',
@@ -522,6 +533,7 @@ function renderMemberCard(state, member, callbacks) {
     'swarm-member-card',
     isWorking ? 'is-working' : '',
     isKilled ? 'is-killed' : '',
+    isStuck ? 'is-stuck' : '',
     hasFailure ? 'has-failure' : '',
   ]
     .filter(Boolean)
@@ -530,13 +542,18 @@ function renderMemberCard(state, member, callbacks) {
   return el('article', { className: cardCls }, children);
 }
 
-function renderCoordinatorQuickComposer(swarm, coordinator, callbacks) {
+function renderCoordinatorQuickComposer(state, swarm, coordinator, callbacks) {
   if (!callbacks.canSendMessage || !coordinator) return null;
   const targetConvId = coordinator.conversationId || swarm.swarmId || null;
   if (!targetConvId) return null;
 
   const draftKey = swarm.swarmId || swarm.conversationId || 'default';
-  let sending = false;
+  if (!(state.sendingCoordinatorSwarmIds instanceof Set)) {
+    state.sendingCoordinatorSwarmIds = new Set();
+  }
+  const sendingSet = state.sendingCoordinatorSwarmIds;
+  const isSending = () => sendingSet.has(draftKey);
+  const currentlySending = isSending();
 
   const input = el('input', {
     type: 'text',
@@ -544,37 +561,44 @@ function renderCoordinatorQuickComposer(swarm, coordinator, callbacks) {
     placeholder: `向 @${coordinator.name || 'coordinator'} 发送指令或补充需求…`,
     'aria-label': '给协调者发消息',
     value: coordinatorDrafts.get(draftKey) || '',
+    disabled: currentlySending,
   });
 
   const sendBtn = el('button', {
     type: 'button',
     className: 'btn btn-primary btn-compact swarm-composer-btn',
-    disabled: !(coordinatorDrafts.get(draftKey) || '').trim(),
-    textContent: '发送',
+    disabled: currentlySending || !(coordinatorDrafts.get(draftKey) || '').trim(),
+    textContent: currentlySending ? '发送中…' : '发送',
   });
 
   const syncDisabled = () => {
-    sendBtn.disabled = sending || !input.value.trim();
+    sendBtn.disabled = isSending() || !input.value.trim();
   };
 
   const doSend = async () => {
     const text = input.value.trim();
-    if (!text || sending) return;
-    sending = true;
+    if (!text || isSending()) return;
+    sendingSet.add(draftKey);
     input.disabled = true;
     sendBtn.disabled = true;
     sendBtn.textContent = '发送中…';
     try {
-      const ok = await callbacks.onSendCoordinatorMessage(text, targetConvId);
+      const ok = Boolean(await callbacks.onSendCoordinatorMessage(text, targetConvId));
       if (ok) {
-        input.value = '';
         coordinatorDrafts.delete(draftKey);
+        if (input.isConnected) {
+          input.value = '';
+        }
       }
     } finally {
-      sending = false;
-      input.disabled = false;
-      sendBtn.textContent = '发送';
-      syncDisabled();
+      sendingSet.delete(draftKey);
+      if (input.isConnected && sendBtn.isConnected) {
+        input.disabled = false;
+        sendBtn.textContent = '发送';
+        syncDisabled();
+      } else {
+        callbacks.onStateChange();
+      }
     }
   };
 
@@ -662,7 +686,7 @@ function renderMembersSubTab(state, swarm, callbacks) {
     );
   }
 
-  const composer = renderCoordinatorQuickComposer(swarm, coordinator, callbacks);
+  const composer = renderCoordinatorQuickComposer(state, swarm, coordinator, callbacks);
   if (composer) {
     children.push(composer);
   }
@@ -671,12 +695,67 @@ function renderMembersSubTab(state, swarm, callbacks) {
 }
 
 /* 4. Sub-view 2: Board */
-function buildTokenizedBodyNodes(text, handlers) {
+function buildBoardTokenWhitelist(swarm) {
+  const lowerToCanonical = new Map();
+  const numberedGroups = new Map();
+  const knownChannels = new Map();
+
+  const registerMemberName = (rawName) => {
+    if (typeof rawName !== 'string' || !rawName.trim()) return;
+    const canonical = rawName.trim();
+    const lower = canonical.toLowerCase();
+    if (!lowerToCanonical.has(lower)) {
+      lowerToCanonical.set(lower, canonical);
+    }
+    const groupMatch = lower.match(/^(.+)-(\d+)$/);
+    if (groupMatch) {
+      const base = groupMatch[1];
+      let bucket = numberedGroups.get(base);
+      if (!bucket) {
+        bucket = [];
+        numberedGroups.set(base, bucket);
+      }
+      if (!bucket.includes(canonical)) {
+        bucket.push(canonical);
+      }
+    }
+  };
+
+  if (Array.isArray(swarm?.members)) {
+    for (const m of swarm.members) {
+      if (m && typeof m.name === 'string') registerMemberName(m.name);
+    }
+  }
+  if (typeof swarm?.member === 'string') {
+    registerMemberName(swarm.member);
+  }
+
+  if (Array.isArray(swarm?.channels)) {
+    for (const ch of swarm.channels) {
+      if (ch && typeof ch.name === 'string' && ch.name.trim()) {
+        const canonical = ch.name.trim();
+        const lower = canonical.toLowerCase();
+        if (!knownChannels.has(lower)) {
+          knownChannels.set(lower, canonical);
+        }
+      }
+    }
+  }
+
+  return { lowerToCanonical, numberedGroups, knownChannels };
+}
+
+function buildTokenizedBodyNodes(text, handlers, whitelist) {
   const frag = document.createDocumentFragment();
   if (typeof text !== 'string' || !text) return frag;
 
-  // Match @all, @#channel, @member, or #<digits> only at start or after non-word char
-  const tokenRe = /(^|[^\w/])(@all\b|@#[a-zA-Z0-9_-]+|@[a-zA-Z0-9_-]+|#\d+\b)/g;
+  const lowerToCanonical = whitelist?.lowerToCanonical || new Map();
+  const numberedGroups = whitelist?.numberedGroups || new Map();
+  const knownChannels = whitelist?.knownChannels || new Map();
+
+  // Match @#channel, @member (Unicode-aware), #<digits>, or #<channel> at start or after safe boundary
+  const tokenRe =
+    /(^|[^\p{L}\p{Nd}_/.-])(@#[\p{L}\p{Nd}_-]+|@[\p{L}\p{Nd}_-]+|#\d+(?![\p{L}\p{Nd}_-])|#[\p{L}\p{Nd}_-]+(?![\p{L}\p{Nd}_-]))/gu;
   let lastIndex = 0;
   let match;
 
@@ -689,41 +768,83 @@ function buildTokenizedBodyNodes(text, handlers) {
       frag.appendChild(document.createTextNode(text.slice(lastIndex, tokenStart)));
     }
 
-    if (token === '@all') {
+    if (token.toLowerCase() === '@all') {
       frag.appendChild(el('span', { className: 'swarm-mention swarm-mention-all', textContent: token }));
     } else if (token.startsWith('@#')) {
       const chName = token.slice(2);
-      frag.appendChild(
-        el('button', {
-          type: 'button',
-          className: 'swarm-mention swarm-mention-channel',
-          title: `切换到频道 #${chName}`,
-          textContent: token,
-          onClick: () => handlers.onChannelClick(chName),
-        }),
-      );
+      const canonicalCh = knownChannels.get(chName.toLowerCase());
+      if (canonicalCh) {
+        frag.appendChild(
+          el('button', {
+            type: 'button',
+            className: 'swarm-mention swarm-mention-channel',
+            title: `切换到频道 #${canonicalCh}`,
+            textContent: token,
+            onClick: () => handlers.onChannelClick(canonicalCh),
+          }),
+        );
+      } else {
+        frag.appendChild(document.createTextNode(token));
+      }
     } else if (token.startsWith('@')) {
       const targetName = token.slice(1);
-      frag.appendChild(
-        el('button', {
-          type: 'button',
-          className: 'swarm-mention',
-          title: `筛选 @${targetName} 的发言`,
-          textContent: token,
-          onClick: () => handlers.onMentionClick(targetName),
-        }),
-      );
+      const lower = targetName.toLowerCase();
+      const canonical = lowerToCanonical.get(lower);
+      const groupMembers = !canonical ? numberedGroups.get(lower) : null;
+
+      if (canonical) {
+        frag.appendChild(
+          el('button', {
+            type: 'button',
+            className: 'swarm-mention',
+            title: `筛选 @${canonical} 的发言`,
+            textContent: token,
+            onClick: () => handlers.onMentionClick(canonical),
+          }),
+        );
+      } else if (groupMembers && groupMembers.length > 0) {
+        const groupFilter = `${lower}-*`;
+        frag.appendChild(
+          el('button', {
+            type: 'button',
+            className: 'swarm-mention',
+            title: `筛选分组 @${targetName} (${groupMembers.join(', ')}) 的发言`,
+            textContent: token,
+            onClick: () => handlers.onMentionClick(groupFilter),
+          }),
+        );
+      } else {
+        frag.appendChild(document.createTextNode(token));
+      }
     } else if (token.startsWith('#')) {
-      const targetSeq = Number(token.slice(1));
-      frag.appendChild(
-        el('button', {
-          type: 'button',
-          className: 'swarm-seq-ref',
-          title: `跳转到留言 ${token}`,
-          textContent: token,
-          onClick: () => handlers.onSeqJump(targetSeq),
-        }),
-      );
+      if (/^#\d+$/.test(token)) {
+        const targetSeq = Number(token.slice(1));
+        frag.appendChild(
+          el('button', {
+            type: 'button',
+            className: 'swarm-seq-ref',
+            title: `跳转到留言 ${token}`,
+            textContent: token,
+            onClick: () => handlers.onSeqJump(targetSeq),
+          }),
+        );
+      } else {
+        const chName = token.slice(1);
+        const canonicalCh = knownChannels.get(chName.toLowerCase());
+        if (canonicalCh) {
+          frag.appendChild(
+            el('button', {
+              type: 'button',
+              className: 'swarm-mention swarm-mention-channel',
+              title: `切换到频道 #${canonicalCh}`,
+              textContent: token,
+              onClick: () => handlers.onChannelClick(canonicalCh),
+            }),
+          );
+        } else {
+          frag.appendChild(document.createTextNode(token));
+        }
+      }
     } else {
       frag.appendChild(document.createTextNode(token));
     }
@@ -760,7 +881,7 @@ function getCollapsedPreviewText(text) {
   return `${clipped.trimEnd()}…`;
 }
 
-function renderMessageCard(state, swarm, msg, callbacks, handlers) {
+function renderMessageCard(state, swarm, msg, callbacks, handlers, whitelist) {
   const swarmKey = swarm.swarmId || swarm.conversationId || 'swarm';
   const expandKey = `${swarmKey}:${msg.seq}`;
   const isHighlighted = state.swarmUi.highlightedSeq === msg.seq;
@@ -799,7 +920,7 @@ function renderMessageCard(state, swarm, msg, callbacks, handlers) {
     );
   }
 
-  const timeText = callbacks.formatTime(msg.time);
+  const timeText = callbacks.formatTime(msg.timeMs ?? msg.time);
   const metaRow = el('div', { className: 'swarm-msg-meta' }, [
     metaLeft,
     timeText ? el('span', { className: 'meta-time', textContent: timeText }) : null,
@@ -811,7 +932,7 @@ function renderMessageCard(state, swarm, msg, callbacks, handlers) {
   const renderBodyContent = () => {
     const expanded = expandedSeqKeys.has(expandKey);
     const displayText = isLong && !expanded ? getCollapsedPreviewText(fullText) : fullText;
-    bodyEl.replaceChildren(buildTokenizedBodyNodes(displayText, handlers));
+    bodyEl.replaceChildren(buildTokenizedBodyNodes(displayText, handlers, whitelist));
 
     if (isLong) {
       const btn = el('button', {
@@ -848,6 +969,7 @@ function renderMessageCard(state, swarm, msg, callbacks, handlers) {
 
 function renderBoardSubTab(state, swarm, callbacks) {
   const allMessages = Array.isArray(swarm.messages) ? swarm.messages : [];
+  const whitelist = buildBoardTokenWhitelist(swarm);
   const listHost = el('div', { className: 'swarm-board-list' });
   const countBadge = el('span', { className: 'meta-time swarm-board-count' });
 
@@ -902,6 +1024,16 @@ function renderBoardSubTab(state, swarm, callbacks) {
       // Check if message exists in loaded window under different filter
       const targetMsg = allMessages.find((m) => m && !m.isControl && Number(m.seq) === targetSeq);
       if (!targetMsg) {
+        const currentTail = Number(state.swarmUi.tailLimit) || DEFAULT_SWARM_TAIL_LIMIT;
+        if (
+          swarm.truncated === true &&
+          currentTail < MAX_SWARM_TAIL_LIMIT &&
+          typeof callbacks.onLoadEarlierMessages === 'function'
+        ) {
+          callbacks.onNotify?.(`留言 #${targetSeq} 在更早记录中，正在扩大窗口加载…`, 'info');
+          void callbacks.onLoadEarlierMessages({ targetSeq });
+          return;
+        }
         callbacks.onNotify?.(`留言 #${targetSeq} 不在当前加载窗口内。`, 'info');
         return;
       }
@@ -977,7 +1109,9 @@ function renderBoardSubTab(state, swarm, callbacks) {
       return;
     }
 
-    const cards = filtered.map((msg) => renderMessageCard(state, swarm, msg, callbacks, handlers));
+    const cards = filtered.map((msg) =>
+      renderMessageCard(state, swarm, msg, callbacks, handlers, whitelist),
+    );
     listHost.replaceChildren(...cards);
   };
 
@@ -1016,6 +1150,9 @@ function renderBoardSubTab(state, swarm, callbacks) {
   const children = [filterBar];
 
   if (state.swarmUi.senderFilter) {
+    const senderLabel = state.swarmUi.senderFilter.endsWith('-*')
+      ? `分组：@${state.swarmUi.senderFilter.slice(0, -2)} (全部)`
+      : `发送者：@${state.swarmUi.senderFilter}`;
     children.push(
       el('div', { className: 'swarm-active-filters' }, [
         el('button', {
@@ -1027,7 +1164,7 @@ function renderBoardSubTab(state, swarm, callbacks) {
             callbacks.onStateChange();
           },
         }, [
-          el('span', { textContent: `发送者：@${state.swarmUi.senderFilter}` }),
+          el('span', { textContent: senderLabel }),
           el('span', { className: 'swarm-filter-pill-x', 'aria-hidden': 'true', textContent: '×' }),
         ]),
       ]),
@@ -1037,11 +1174,26 @@ function renderBoardSubTab(state, swarm, callbacks) {
   if (swarm.truncated === true) {
     const loadedNonControl = allMessages.filter((m) => m && !m.isControl).length;
     const totalAll = swarm.totalMessages || swarm.head || loadedNonControl;
+    const currentTail = Number(state.swarmUi.tailLimit) || DEFAULT_SWARM_TAIL_LIMIT;
+    const canLoadMore =
+      currentTail < MAX_SWARM_TAIL_LIMIT && typeof callbacks.onLoadEarlierMessages === 'function';
+    const isLoadingMore = Boolean(callbacks.isLoadingEarlierMessages);
     children.push(
-      el('div', {
-        className: 'inline-notice swarm-truncated-notice',
-        textContent: `显示最近 ${loadedNonControl} / 总计 ${totalAll} 条留言（更早记录已折叠）`,
-      }),
+      el('div', { className: 'inline-notice swarm-truncated-notice' }, [
+        el('span', {
+          className: 'swarm-truncated-text',
+          textContent: `显示最近 ${loadedNonControl} / 总计 ${totalAll} 条留言（更早记录已折叠）`,
+        }),
+        canLoadMore
+          ? el('button', {
+              type: 'button',
+              className: 'btn btn-compact swarm-load-more-btn',
+              disabled: isLoadingMore,
+              textContent: isLoadingMore ? '加载中…' : '加载更早消息',
+              onClick: () => callbacks.onLoadEarlierMessages(),
+            })
+          : null,
+      ]),
     );
   }
 
@@ -1395,16 +1547,13 @@ function renderGraphSubTab(state, swarm, callbacks) {
     includeControl: false,
   });
 
-  // Clamp replayIndex cleanly
+  // Clamp replaySeq cleanly against the active channel's messages
   if (channelMessages.length === 0) {
-    state.swarmUi.replayIndex = null;
+    state.swarmUi.replaySeq = null;
     stopSwarmReplay();
-  } else if (typeof state.swarmUi.replayIndex === 'number') {
-    if (state.swarmUi.replayIndex >= channelMessages.length) {
-      state.swarmUi.replayIndex = channelMessages.length - 1;
-    } else if (state.swarmUi.replayIndex < 0) {
-      state.swarmUi.replayIndex = 0;
-    }
+  } else if (typeof state.swarmUi.replaySeq === 'number') {
+    const resolved = resolveReplayPosition(channelMessages, state.swarmUi.replaySeq);
+    state.swarmUi.replaySeq = resolved.isReplaying ? resolved.seq : null;
   }
 
   const root = el('div', { className: 'section-block swarm-graph-section', 'aria-label': '蜂群通信关系图' });
@@ -1423,32 +1572,33 @@ function renderGraphSubTab(state, swarm, callbacks) {
 
   let renderGraphDynamicParts = () => {};
 
+  const stepReplayForward = () => {
+    if (!root.isConnected || state.activeTab !== 'swarm' || state.swarmUi.subTab !== 'graph') {
+      stopSwarmReplay();
+      return;
+    }
+    const pos = resolveReplayPosition(channelMessages, state.swarmUi.replaySeq);
+    const cur = pos.isReplaying ? pos.index : 0;
+    if (cur >= len - 1) {
+      stopSwarmReplay();
+      renderGraphDynamicParts();
+      return;
+    }
+    state.swarmUi.replaySeq = channelMessages[cur + 1].seq;
+    renderGraphDynamicParts();
+  };
+
   const startReplay = () => {
     if (len === 0) return;
     stopSwarmReplay();
-    if (
-      state.swarmUi.replayIndex === null ||
-      state.swarmUi.replayIndex >= len - 1
-    ) {
-      state.swarmUi.replayIndex = 0;
+    const pos = resolveReplayPosition(channelMessages, state.swarmUi.replaySeq);
+    if (!pos.isReplaying || pos.index >= len - 1) {
+      state.swarmUi.replaySeq = channelMessages[0].seq;
     }
     replayPlaying = true;
     renderGraphDynamicParts();
 
-    activeReplayTick = () => {
-      if (!root.isConnected || state.activeTab !== 'swarm' || state.swarmUi.subTab !== 'graph') {
-        stopSwarmReplay();
-        return;
-      }
-      const cur = typeof state.swarmUi.replayIndex === 'number' ? state.swarmUi.replayIndex : 0;
-      if (cur >= len - 1) {
-        stopSwarmReplay();
-        renderGraphDynamicParts();
-        return;
-      }
-      state.swarmUi.replayIndex = cur + 1;
-      renderGraphDynamicParts();
-    };
+    activeReplayTick = stepReplayForward;
 
     replayTimer = setInterval(() => {
       if (activeReplayTick) activeReplayTick();
@@ -1482,13 +1632,9 @@ function renderGraphSubTab(state, swarm, callbacks) {
       textContent: '◀',
       onClick: () => {
         stopSwarmReplay();
-        const isRep =
-          typeof state.swarmUi.replayIndex === 'number' &&
-          state.swarmUi.replayIndex >= 0 &&
-          state.swarmUi.replayIndex < len;
-        state.swarmUi.replayIndex = isRep
-          ? Math.max(0, state.swarmUi.replayIndex - 1)
-          : Math.max(0, len - 2);
+        const pos = resolveReplayPosition(channelMessages, state.swarmUi.replaySeq);
+        const nextIdx = pos.isReplaying ? Math.max(0, pos.index - 1) : Math.max(0, len - 2);
+        state.swarmUi.replaySeq = channelMessages[nextIdx].seq;
         renderGraphDynamicParts();
       },
     });
@@ -1501,8 +1647,9 @@ function renderGraphSubTab(state, swarm, callbacks) {
       textContent: '▶',
       onClick: () => {
         stopSwarmReplay();
-        if (typeof state.swarmUi.replayIndex === 'number' && state.swarmUi.replayIndex < len - 1) {
-          state.swarmUi.replayIndex = state.swarmUi.replayIndex + 1;
+        const pos = resolveReplayPosition(channelMessages, state.swarmUi.replaySeq);
+        if (pos.isReplaying && pos.index < len - 1) {
+          state.swarmUi.replaySeq = channelMessages[pos.index + 1].seq;
           renderGraphDynamicParts();
         }
       },
@@ -1517,7 +1664,8 @@ function renderGraphSubTab(state, swarm, callbacks) {
       'aria-label': '通信回放时间轴',
       onInput: (e) => {
         stopSwarmReplay();
-        state.swarmUi.replayIndex = Number(e.target.value);
+        const idx = Math.max(0, Math.min(len - 1, Number(e.target.value)));
+        state.swarmUi.replaySeq = channelMessages[idx].seq;
         renderGraphDynamicParts();
       },
     });
@@ -1529,8 +1677,8 @@ function renderGraphSubTab(state, swarm, callbacks) {
       textContent: '实时',
       onClick: () => {
         stopSwarmReplay();
-        if (state.swarmUi.replayIndex !== null) {
-          state.swarmUi.replayIndex = null;
+        if (state.swarmUi.replaySeq !== null) {
+          state.swarmUi.replaySeq = null;
           renderGraphDynamicParts();
         }
       },
@@ -1550,18 +1698,22 @@ function renderGraphSubTab(state, swarm, callbacks) {
   }
 
   renderGraphDynamicParts = () => {
-    const isReplaying =
-      len > 0 &&
-      typeof state.swarmUi.replayIndex === 'number' &&
-      state.swarmUi.replayIndex >= 0 &&
-      state.swarmUi.replayIndex < len;
-    const currentIdx = isReplaying ? state.swarmUi.replayIndex : len - 1;
-    const maxSeq = isReplaying ? channelMessages[currentIdx].seq : null;
+    const pos = resolveReplayPosition(channelMessages, state.swarmUi.replaySeq);
+    const isReplaying = pos.isReplaying;
+    const currentIdx = pos.index >= 0 ? pos.index : 0;
+    const maxSeq = isReplaying ? pos.seq : null;
+
+    const useSnapshotEdges =
+      !isReplaying &&
+      (state.swarmUi.channel || 'all') === 'all' &&
+      Array.isArray(swarm.edges) &&
+      swarm.edges.length > 0;
 
     const graph = computeSwarmReplayGraph(members, channelMessages, {
       maxSeq,
       expandAll: Boolean(state.swarmUi.expandAllEdges),
       hideInactive: Boolean(state.swarmUi.hideInactiveGraph),
+      snapshotEdges: useSnapshotEdges ? swarm.edges : null,
     });
 
     statsLabel.textContent = `${graph.nodes.length} 节点 · ${graph.edges.length} 连线`;
@@ -1583,6 +1735,10 @@ function renderGraphSubTab(state, swarm, callbacks) {
         typeof focusedNode.conversationId === 'string' && focusedNode.conversationId.trim()
           ? focusedNode.conversationId.trim()
           : null;
+      const displayPosts =
+        useSnapshotEdges && typeof focusedNode.posts === 'number' && focusedNode.posts > focusedNode.windowPosts
+          ? focusedNode.posts
+          : focusedNode.windowPosts;
 
       inspectorHost.replaceChildren(
         el('div', { className: 'swarm-graph-inspector' }, [
@@ -1590,7 +1746,7 @@ function renderGraphSubTab(state, swarm, callbacks) {
             el('span', { className: 'swarm-member-name', textContent: `@${focusedNode.name}` }),
             el('span', {
               className: 'meta-time',
-              textContent: `${STATUS_LABELS[focusedNode.status] || focusedNode.status} · 发言 ${focusedNode.windowPosts} · 发出 ${outEdges} / 收到 ${inEdges}`,
+              textContent: `${STATUS_LABELS[focusedNode.status] || focusedNode.status} · 发言 ${displayPosts} · 发出 ${outEdges} / 收到 ${inEdges}`,
             }),
           ]),
           el('div', { className: 'swarm-graph-inspector-actions' }, [
@@ -1672,10 +1828,11 @@ function renderGraphSubTab(state, swarm, callbacks) {
         ]),
       );
     } else {
+      const liveMsgTotal = useSnapshotEdges ? swarm.totalMessages || len : len;
       captionHost.replaceChildren(
         el('div', {
           className: 'swarm-replay-caption',
-          textContent: `实时全量 · 共 ${len} 条留言 · 点击节点聚焦连线或拖动时间轴回放`,
+          textContent: `实时全量 · 共 ${liveMsgTotal} 条留言 · 点击节点聚焦连线或拖动时间轴回放`,
         }),
       );
     }
@@ -1683,20 +1840,7 @@ function renderGraphSubTab(state, swarm, callbacks) {
 
   // Re-bind active playback tick if background poll re-rendered while playing
   if (replayPlaying && replayTimer) {
-    activeReplayTick = () => {
-      if (!root.isConnected || state.activeTab !== 'swarm' || state.swarmUi.subTab !== 'graph') {
-        stopSwarmReplay();
-        return;
-      }
-      const cur = typeof state.swarmUi.replayIndex === 'number' ? state.swarmUi.replayIndex : 0;
-      if (cur >= len - 1) {
-        stopSwarmReplay();
-        renderGraphDynamicParts();
-        return;
-      }
-      state.swarmUi.replayIndex = cur + 1;
-      renderGraphDynamicParts();
-    };
+    activeReplayTick = stepReplayForward;
   }
 
   // Top controls bar

@@ -2,21 +2,28 @@ import {
   App,
   applyDocumentTheme,
   applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
+} from './mcp-app-client.mjs';
 import {
+  DEFAULT_SWARM_TAIL_LIMIT,
+  MAX_SWARM_TAIL_LIMIT,
   applyConversationInput,
   applyStructuredPayloadState,
   applySwarmPayloadState,
   buildActionToolArgs,
   buildRefreshToolArgs,
   computeDataSignature,
+  computeDynamicTabTitle,
   createInitialState,
   detectThemeFromColor,
   formatReceiptAnswer,
   formatShortConversationId,
+  formatTime,
   getDraftAnswer,
+  getNextSwarmTailLimit,
   getOrCreateDraft,
+  isTextEditingTarget,
   mapSidecarCssVariables,
+  parseFileUriForAuxPane,
   partitionDecisions,
   resolveEffectiveKind,
   sortSubagentsForDisplay,
@@ -66,14 +73,20 @@ const TASK_PRIORITY_LABELS = {
 const TOAST_DURATION_MS = 4200;
 const CLEAR_CONFIRM_TIMEOUT_MS = 5000;
 const AUTO_REFRESH_INTERVAL_MS = 5000;
+const MCP_INITIAL_FETCH_FALLBACK_MS = 600;
 
 const state = createInitialState();
 
 let toastTimer = null;
 let autoRefreshTimer = null;
+let mcpFallbackTimer = null;
 let visibilityListenerBound = false;
 let silentSyncInFlight = false;
+let loadingEarlierSwarm = false;
 let refreshRequestSeq = 0;
+let hostConversationId = null;
+let userSwitchedSession = false;
+let lastSidecarTabTitle = null;
 let mainHost = null;
 let toastHost = null;
 
@@ -425,31 +438,172 @@ function applyStructuredPayload(payload) {
   syncConfirmClearTimers();
 }
 
-function formatTime(iso) {
-  if (!iso || typeof iso !== 'string') return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  const now = new Date();
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) return `${hh}:${mm}`;
-  const mo = String(d.getMonth() + 1).padStart(2, '0');
-  const da = String(d.getDate()).padStart(2, '0');
-  return `${mo}-${da} ${hh}:${mm}`;
+function clearMcpFallbackTimer() {
+  if (mcpFallbackTimer) {
+    clearTimeout(mcpFallbackTimer);
+    mcpFallbackTimer = null;
+  }
 }
 
 function isUserEditingControl() {
-  const activeEl = document.activeElement;
-  if (!activeEl || typeof activeEl.tagName !== 'string') return false;
-  const tag = activeEl.tagName.toUpperCase();
-  return tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT';
+  return isTextEditingTarget(document.activeElement);
 }
 
-async function fetchSwarmFromSidecar(explicitConvId = null, { ignoreEtag = false } = {}) {
+function getEffectiveCwd() {
+  if (typeof state.cwd === 'string' && state.cwd.trim()) {
+    return state.cwd.trim();
+  }
+  if (isSidecarRuntime()) {
+    if (typeof window.sidecar?.cwd === 'string' && window.sidecar.cwd.trim()) {
+      return window.sidecar.cwd.trim();
+    }
+    if (typeof window.sidecar?.workspacePath === 'string' && window.sidecar.workspacePath.trim()) {
+      return window.sidecar.workspacePath.trim();
+    }
+  }
+  return null;
+}
+
+function resolveOpenableReference(rawRef, cwd = getEffectiveCwd()) {
+  if (typeof rawRef !== 'string') return null;
+  const trimmed = rawRef.trim();
+  if (!trimmed) return null;
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return { type: 'url', url: parsed.href };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  const uri = parseFileUriForAuxPane(trimmed, cwd);
+  if (uri) {
+    return { type: 'file', uri };
+  }
+  return null;
+}
+
+function canOpenTarget(target) {
+  if (!target) return false;
+  if (target.type === 'url') {
+    if (isSidecarRuntime()) {
+      return typeof window.sidecar?.ui?.openExternal === 'function';
+    }
+    return Boolean(app && state.connected);
+  }
+  if (target.type === 'file') {
+    if (isSidecarRuntime()) {
+      return typeof window.sidecar?.ui?.toggleAuxPane === 'function';
+    }
+    return Boolean(app && state.connected);
+  }
+  return false;
+}
+
+async function openReferenceTarget(rawRef, cwd = getEffectiveCwd()) {
+  const target = resolveOpenableReference(rawRef, cwd);
+  if (!target) return false;
+
+  if (target.type === 'url') {
+    if (isSidecarRuntime()) {
+      if (typeof window.sidecar?.ui?.openExternal !== 'function') {
+        showToast('当前宿主未开放外部链接打开能力。', 'warning');
+        return false;
+      }
+      try {
+        await window.sidecar.ui.openExternal(target.url);
+        return true;
+      } catch (err) {
+        showToast(
+          `打开外部链接失败：${err instanceof Error ? err.message : String(err)}`,
+          'warning',
+        );
+        return false;
+      }
+    }
+
+    if (!app || !state.connected) {
+      showToast('MCP App 尚未连接宿主。', 'warning');
+      return false;
+    }
+    try {
+      const res = await app.openLink({ url: target.url });
+      if (res?.isError) {
+        showToast('宿主拒绝打开该外部链接。', 'warning');
+        return false;
+      }
+      return true;
+    } catch (err) {
+      showToast(
+        `打开外部链接失败：${err instanceof Error ? err.message : String(err)}`,
+        'warning',
+      );
+      return false;
+    }
+  }
+
+  if (target.type === 'file') {
+    if (isSidecarRuntime()) {
+      if (typeof window.sidecar?.ui?.toggleAuxPane !== 'function') {
+        showToast('当前宿主未开放侧边栏文件预览能力。', 'warning');
+        return false;
+      }
+      try {
+        await window.sidecar.ui.toggleAuxPane({ tabType: 'fileView', uri: target.uri });
+        return true;
+      } catch (err) {
+        showToast(
+          `打开文件失败：${err instanceof Error ? err.message : String(err)}`,
+          'warning',
+        );
+        return false;
+      }
+    }
+
+    if (!app || !state.connected) {
+      showToast('MCP App 尚未连接宿主。', 'warning');
+      return false;
+    }
+    try {
+      await app.request('com.google.antigravity/toggle-aux-pane', {
+        tabType: 'fileView',
+        uri: target.uri,
+      });
+      return true;
+    } catch (err) {
+      showToast(
+        `打开文件失败：${err instanceof Error ? err.message : String(err)}`,
+        'warning',
+      );
+      return false;
+    }
+  }
+
+  return false;
+}
+
+function syncSidecarTabTitle() {
+  if (!isSidecarRuntime()) return;
+  if (typeof window.sidecar?.ui?.setTabTitle !== 'function') return;
+  const nextTitle = computeDynamicTabTitle(state);
+  if (nextTitle === lastSidecarTabTitle) return;
+  lastSidecarTabTitle = nextTitle;
+  try {
+    window.sidecar.ui.setTabTitle(nextTitle);
+  } catch {
+    // Ignore host errors when dynamic tab title is unsupported
+  }
+}
+
+async function fetchSwarmFromSidecar(
+  explicitConvId = null,
+  { ignoreEtag = false, tailLimit = null } = {},
+) {
   if (!isSidecarRuntime()) return null;
 
   const convId =
@@ -462,6 +616,13 @@ async function fetchSwarmFromSidecar(explicitConvId = null, { ignoreEtag = false
   if (convId) {
     params.set('conversationId', convId);
   }
+  const effectiveTail =
+    tailLimit !== null && tailLimit !== undefined && Number.isFinite(Number(tailLimit)) && Number(tailLimit) > 0
+      ? Math.floor(Number(tailLimit))
+      : Number.isFinite(Number(state.swarmUi?.tailLimit)) && Number(state.swarmUi.tailLimit) > 0
+        ? Math.floor(Number(state.swarmUi.tailLimit))
+        : DEFAULT_SWARM_TAIL_LIMIT;
+
   const canReuseEtag =
     !ignoreEtag &&
     Boolean(state.swarm?.found) &&
@@ -471,7 +632,7 @@ async function fetchSwarmFromSidecar(explicitConvId = null, { ignoreEtag = false
   if (canReuseEtag) {
     params.set('etag', state.swarmEtag.trim());
   }
-  params.set('tail', '160');
+  params.set('tail', String(effectiveTail));
 
   try {
     const res = await window.sidecar.fetch(`/api/swarm?${params.toString()}`, {
@@ -485,6 +646,72 @@ async function fetchSwarmFromSidecar(explicitConvId = null, { ignoreEtag = false
   } catch {
     // Gracefully ignore missing /api/swarm endpoint or transient errors so Lead panel is unaffected.
     return null;
+  }
+}
+
+async function loadEarlierSwarmMessages({ targetSeq = null } = {}) {
+  if (!isSidecarRuntime() || loadingEarlierSwarm) return false;
+  const currentTail = Number(state.swarmUi?.tailLimit) || DEFAULT_SWARM_TAIL_LIMIT;
+  if (currentTail >= MAX_SWARM_TAIL_LIMIT) return false;
+
+  const desiredMin =
+    targetSeq !== null &&
+    Number.isFinite(Number(targetSeq)) &&
+    typeof state.swarm?.head === 'number' &&
+    state.swarm.head >= Number(targetSeq)
+      ? state.swarm.head - Number(targetSeq) + 20
+      : null;
+
+  const nextTail = getNextSwarmTailLimit(currentTail, desiredMin);
+  if (nextTail <= currentTail) return false;
+
+  const reqConvId = state.conversationId;
+  loadingEarlierSwarm = true;
+  state.swarmUi.tailLimit = nextTail;
+  render();
+
+  try {
+    const payload = await fetchSwarmFromSidecar(reqConvId, {
+      ignoreEtag: true,
+      tailLimit: nextTail,
+    });
+    if (state.conversationId !== reqConvId) return false;
+    if (payload !== null) {
+      applySwarmPayloadState(state, payload);
+      if (state.swarm?.found === true) {
+        state.hasData = true;
+        state.loading = false;
+      }
+    }
+
+    if (targetSeq !== null && Number.isFinite(Number(targetSeq))) {
+      const messages = Array.isArray(state.swarm?.messages) ? state.swarm.messages : [];
+      const found = messages.find((m) => m && !m.isControl && Number(m.seq) === Number(targetSeq));
+      if (found) {
+        state.swarmUi.search = '';
+        state.swarmUi.senderFilter = null;
+        if (state.swarmUi.channel !== 'all') {
+          const msgCh = found.channel || 'main';
+          if (msgCh !== state.swarmUi.channel) {
+            state.swarmUi.channel = 'all';
+          }
+        }
+        state.swarmUi.highlightedSeq = Number(targetSeq);
+      } else {
+        const loadedCount = messages.filter((m) => m && !m.isControl).length;
+        showToast(
+          `留言 #${targetSeq} 仍不在当前窗口内（已加载最近 ${loadedCount} 条）。`,
+          'info',
+        );
+      }
+    }
+    return true;
+  } catch {
+    showToast('加载更早留言失败，请稍后重试。', 'warning');
+    return false;
+  } finally {
+    loadingEarlierSwarm = false;
+    render();
   }
 }
 
@@ -543,13 +770,16 @@ async function silentSyncFromServer() {
   const wasWithoutData = !state.hasData;
   const beforeSig = computeDataSignature(state);
 
+  const pinHostConv = Boolean(sidecarMode && !userSwitchedSession && hostConversationId && !targetConvId);
+  const leadArgs = pinHostConv
+    ? { conversation_id: hostConversationId }
+    : buildRefreshToolArgs(state, { preserveInactiveConversation: sidecarMode });
+  const swarmFetchConvId = targetConvId || (sidecarMode && !userSwitchedSession ? hostConversationId : null);
+
   try {
     const [leadSettled, swarmSettled] = await Promise.allSettled([
-      callBackendTool(
-        'lead_decision_list',
-        buildRefreshToolArgs(state, { preserveInactiveConversation: sidecarMode }),
-      ),
-      sidecarMode ? fetchSwarmFromSidecar(targetConvId) : Promise.resolve(null),
+      callBackendTool('lead_decision_list', leadArgs),
+      sidecarMode ? fetchSwarmFromSidecar(swarmFetchConvId) : Promise.resolve(null),
     ]);
 
     if (reqSeq !== refreshRequestSeq) return;
@@ -565,12 +795,30 @@ async function silentSyncFromServer() {
     }
 
     let swarmChanged = false;
-    if (sidecarMode && swarmSettled.status === 'fulfilled' && swarmSettled.value !== null) {
-      const res = applySwarmPayloadState(state, swarmSettled.value);
-      swarmChanged = Boolean(res?.changed);
-      if (state.swarm?.found === true) {
-        state.hasData = true;
-        state.loading = false;
+    if (sidecarMode) {
+      const nextConvId = state.conversationId;
+      let swarmPayload = null;
+
+      if (nextConvId !== targetConvId || nextConvId !== swarmFetchConvId) {
+        // Discard stale swarmSettled from previous conversationId; re-fetch if a new session is active
+        if (nextConvId) {
+          const refetched = await fetchSwarmFromSidecar(nextConvId, { ignoreEtag: true });
+          if (reqSeq !== refreshRequestSeq) return;
+          if (state.conversationId !== nextConvId) return;
+          if (isUserEditingControl()) return;
+          swarmPayload = refetched;
+        }
+      } else if (swarmSettled.status === 'fulfilled') {
+        swarmPayload = swarmSettled.value;
+      }
+
+      if (swarmPayload !== null) {
+        const res = applySwarmPayloadState(state, swarmPayload);
+        swarmChanged = Boolean(res?.changed);
+        if (state.swarm?.found === true) {
+          state.hasData = true;
+          state.loading = false;
+        }
       }
     }
 
@@ -606,6 +854,7 @@ async function switchActiveSession(targetConvId) {
   const nextId = targetConvId.trim();
   if (nextId === state.conversationId) return;
 
+  userSwitchedSession = hostConversationId ? nextId !== hostConversationId : true;
   stopSwarmReplay();
   applyConversationInput(state, nextId);
   syncConfirmClearTimers();
@@ -617,6 +866,7 @@ async function refreshFromServer({
   forceLatest = false,
   conversationId = null,
 } = {}) {
+  clearMcpFallbackTimer();
   if (!canCallBackendTools()) {
     if (!silent) {
       showToast('当前宿主未开放 serverTools 能力，无法主动刷新。', 'warning');
@@ -637,16 +887,22 @@ async function refreshFromServer({
     typeof conversationId === 'string' && conversationId.trim()
       ? conversationId.trim()
       : null;
+  const pinHostConversation = Boolean(
+    sidecarMode && !forceLatest && !userSwitchedSession && hostConversationId,
+  );
   const keepCurrentConv = Boolean(sidecarMode && state.swarm?.found === true);
   const toolArgs = explicitConvId
     ? { conversation_id: explicitConvId }
-    : buildRefreshToolArgs(state, {
-        forceLatest,
-        preserveInactiveConversation: keepCurrentConv,
-      });
+    : pinHostConversation
+      ? { conversation_id: hostConversationId }
+      : buildRefreshToolArgs(state, {
+          forceLatest,
+          preserveInactiveConversation: keepCurrentConv,
+        });
 
   const initialSwarmConvId =
     explicitConvId ||
+    (pinHostConversation ? hostConversationId : null) ||
     (typeof state.conversationId === 'string' && state.conversationId.trim()
       ? state.conversationId.trim()
       : null) ||
@@ -677,6 +933,9 @@ async function refreshFromServer({
         }
       } else if (result?.structuredContent) {
         applyStructuredPayload(result.structuredContent);
+        if (forceLatest && sidecarMode && hostConversationId && state.conversationId && state.conversationId !== hostConversationId) {
+          userSwitchedSession = true;
+        }
         leadOk = true;
       } else if (!state.hasData) {
         state.globalError = '服务端未返回有效状态数据，请点击刷新重试。';
@@ -888,11 +1147,13 @@ function createRefreshIcon(spinning) {
   return svg;
 }
 
-function createEmptyRefreshButton() {
+function createEmptyRefreshButton({ forceLatest = false } = {}) {
   if (!canCallBackendTools()) return null;
+  const pinnedHost = Boolean(isSidecarRuntime() && !forceLatest && !userSwitchedSession && hostConversationId);
+  const locateLatest = forceLatest || (state.active === false && !pinnedHost);
   const label = state.refreshing
     ? '刷新中…'
-    : state.active === false
+    : locateLatest
       ? '刷新并定位最新会话'
       : '刷新最新状态';
   return el(
@@ -901,11 +1162,10 @@ function createEmptyRefreshButton() {
       type: 'button',
       className: 'btn btn-compact empty-refresh-btn',
       disabled: state.refreshing,
-      title:
-        state.active === false
-          ? '当前会话未激活，点击自动定位最新活跃 Lead 会话'
-          : '重新拉取当前会话最新数据',
-      onClick: () => refreshFromServer({ silent: false }),
+      title: locateLatest
+        ? '当前会话未激活，点击自动定位最新活跃 Lead 会话'
+        : '重新拉取当前会话最新数据',
+      onClick: () => refreshFromServer({ silent: false, forceLatest }),
     },
     [createRefreshIcon(state.refreshing), label],
   );
@@ -1044,8 +1304,10 @@ function renderTopbar(pendingCount) {
 
     select.value = hasCurrentInSessions ? state.conversationId : '';
     select.addEventListener('change', () => {
-      if (select.value) {
-        switchActiveSession(select.value);
+      const nextVal = select.value;
+      select.blur();
+      if (nextVal) {
+        switchActiveSession(nextVal);
       }
     });
     left.appendChild(select);
@@ -1104,6 +1366,7 @@ function renderTopbar(pendingCount) {
     ],
   );
 
+  const isPinnedHost = Boolean(isSidecarRuntime() && !userSwitchedSession && hostConversationId);
   const refreshBtn = el(
     'button',
     {
@@ -1112,9 +1375,11 @@ function renderTopbar(pendingCount) {
       disabled: state.refreshing || !canCallBackendTools(),
       title: isPureSwarm
         ? '从服务端重新拉取最新蜂群与会话状态'
-        : state.active === false
-          ? '当前会话未激活，点击将自动定位最新活跃 Lead 会话并刷新'
-          : '从服务端重新拉取最新决策与任务状态',
+        : isPinnedHost
+          ? '从服务端重新拉取当前会话最新状态（可通过顶部下拉框切换其他活跃会话）'
+          : state.active === false
+            ? '当前会话未激活，点击将自动定位最新活跃 Lead 会话并刷新'
+            : '从服务端重新拉取最新决策与任务状态',
       onClick: () => refreshFromServer({ silent: false }),
     },
     [
@@ -1380,6 +1645,32 @@ function renderTabs(pendingCount, resolvedCount, taskCount, subagentCount, stepC
   );
 }
 
+function renderReferenceChip(rawRef) {
+  if (typeof rawRef !== 'string' || !rawRef.trim()) return null;
+  const text = rawRef.trim();
+  const target = resolveOpenableReference(text);
+  if (target && canOpenTarget(target)) {
+    const hoverHint =
+      target.type === 'url'
+        ? `点击打开外部链接：${text}`
+        : `点击在侧边栏打开文件：${text}`;
+    return el('button', {
+      type: 'button',
+      className: 'ref-chip is-clickable',
+      title: hoverHint,
+      onClick: () => void openReferenceTarget(text),
+    }, [
+      el('span', { className: 'ref-chip-text', textContent: `关联：${text}` }),
+      el('span', { className: 'chip-open-icon', 'aria-hidden': 'true', textContent: '↗' }),
+    ]);
+  }
+  return el('div', {
+    className: 'ref-chip',
+    title: text,
+    textContent: `关联：${text}`,
+  });
+}
+
 function renderPendingCard(item) {
   const kind = resolveEffectiveKind(item);
   const draft = getOrCreateDraft(state, item.id);
@@ -1413,14 +1704,9 @@ function renderPendingCard(item) {
   }
 
   // Reference
-  if (item.reference) {
-    card.appendChild(
-      el('div', {
-        className: 'ref-chip',
-        title: item.reference,
-        textContent: `关联：${item.reference}`,
-      }),
-    );
+  const refChip = renderReferenceChip(item.reference);
+  if (refChip) {
+    card.appendChild(refChip);
   }
 
   // Submit button ref so input handlers can toggle disabled state without re-rendering DOM
@@ -1598,6 +1884,11 @@ function renderResolvedCard(item) {
     card.appendChild(el('p', { className: 'card-question', textContent: item.question }));
   }
 
+  const refChip = renderReferenceChip(item.reference);
+  if (refChip) {
+    card.appendChild(refChip);
+  }
+
   if (isAnswered) {
     const display =
       item.answerLabel && item.answerLabel !== item.answer
@@ -1658,7 +1949,7 @@ function renderPendingTab(pendingItems) {
           className: 'empty-desc',
           textContent: `检测到 ${otherSessions.length} 个其他活跃 Lead 会话，可从顶部切换其他活跃会话，或点击下方按钮直接定位最新活跃会话。`,
         }),
-        createEmptyRefreshButton(),
+        createEmptyRefreshButton({ forceLatest: true }),
       ]);
     }
 
@@ -1904,7 +2195,7 @@ function renderTasksTab(tasks, subagents, steps) {
           className: 'empty-desc',
           textContent: `检测到 ${otherSessions.length} 个其他活跃 Lead 会话，可从顶部切换其他活跃会话，或点击下方按钮直接定位最新活跃会话。`,
         }),
-        createEmptyRefreshButton(),
+        createEmptyRefreshButton({ forceLatest: true }),
       ]);
     }
     return el('div', { className: 'empty-state' }, [
@@ -1982,22 +2273,63 @@ function renderTasksTab(tasks, subagents, steps) {
 
       const descText = typeof task.description === 'string' ? task.description.trim() : '';
       if (descText) {
-        children.push(
-          el('details', { className: 'task-desc' }, [
+        const taskKey = task.id || task.subject || '';
+        const isOpen = Boolean(taskKey && state.expandedTaskIds?.has(taskKey));
+        const detailsEl = el(
+          'details',
+          {
+            className: 'task-desc',
+            open: isOpen ? '' : false,
+          },
+          [
             el('summary', {
               className: 'task-desc-summary',
               textContent: '查看任务说明 / 验收标准',
             }),
             el('div', { className: 'task-desc-body', textContent: descText }),
-          ]),
+          ],
         );
+        if (isOpen) {
+          detailsEl.open = true;
+        }
+        if (taskKey) {
+          detailsEl.addEventListener('toggle', () => {
+            if (!(state.expandedTaskIds instanceof Set)) {
+              state.expandedTaskIds = new Set();
+            }
+            if (detailsEl.open) {
+              state.expandedTaskIds.add(taskKey);
+            } else {
+              state.expandedTaskIds.delete(taskKey);
+            }
+          });
+        }
+        children.push(detailsEl);
       }
 
       if (Array.isArray(task.write_scope) && task.write_scope.length > 0) {
         children.push(
           el('div', { className: 'scope-list' }, [
             el('span', { className: 'scope-label', textContent: '写作用域：' }),
-            ...task.write_scope.map((s) => el('span', { className: 'scope-chip', textContent: s })),
+            ...task.write_scope.map((s) => {
+              const target = resolveOpenableReference(s);
+              if (target && target.type === 'file' && canOpenTarget(target)) {
+                return el(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'scope-chip scope-chip-clickable',
+                    title: `点击在侧边栏打开文件：${s}`,
+                    onClick: () => void openReferenceTarget(s),
+                  },
+                  [
+                    el('span', { textContent: s }),
+                    el('span', { className: 'chip-open-icon', 'aria-hidden': 'true', textContent: '↗' }),
+                  ],
+                );
+              }
+              return el('span', { className: 'scope-chip', textContent: s });
+            }),
           ]),
         );
       }
@@ -2113,6 +2445,8 @@ function render() {
         onJumpConversation: (convId) => jumpToConversation(convId),
         onSendCoordinatorMessage: (text, coordConvId) =>
           sendMessageToSwarmCoordinator(text, coordConvId),
+        onLoadEarlierMessages: (opts) => loadEarlierSwarmMessages(opts),
+        isLoadingEarlierMessages: loadingEarlierSwarm,
         onNotify: (msg, type) => showToast(msg, type),
         canJumpConversation: canJumpToConversation(),
         canSendMessage: canSendChatMessage(),
@@ -2129,6 +2463,7 @@ function render() {
   }
 
   mainHost.replaceChildren(shell);
+  syncSidecarTabTitle();
 }
 
 /* Register MCP App lifecycle handlers BEFORE connect() */
@@ -2145,6 +2480,7 @@ function bindMcpAppHandlers(mcpApp) {
   };
 
   mcpApp.ontoolresult = (result) => {
+    clearMcpFallbackTimer();
     if (result?.isError) {
       state.loading = false;
       state.globalError = extractResultError(result, '工具执行失败');
@@ -2165,6 +2501,7 @@ function bindMcpAppHandlers(mcpApp) {
   };
 
   mcpApp.ontoolcancelled = ({ reason } = {}) => {
+    clearMcpFallbackTimer();
     const wasBusy = state.loading || state.refreshing;
     state.loading = false;
     state.refreshing = false;
@@ -2190,6 +2527,8 @@ async function initSidecar() {
     typeof window.sidecar?.conversationId === 'string' && window.sidecar.conversationId.trim()
       ? window.sidecar.conversationId.trim()
       : null;
+  hostConversationId = initialConvId;
+  userSwitchedSession = false;
   if (initialConvId) {
     applyConversationInput(state, initialConvId);
   }
@@ -2223,8 +2562,18 @@ async function initMcpApp() {
     // If lead_decision_post arrived before connect finished without tasks/active metadata, hydrate now
     if (state.hasData && !state.hydratedMeta && canCallBackendTools()) {
       refreshFromServer({ silent: true });
+    } else if (!state.hasData && canCallBackendTools()) {
+      // Fallback fetch in case host did not push initial tool-result after ui/initialize
+      clearMcpFallbackTimer();
+      mcpFallbackTimer = setTimeout(() => {
+        mcpFallbackTimer = null;
+        if (!state.hasData && !state.refreshing && state.connected && canCallBackendTools()) {
+          refreshFromServer({ silent: true });
+        }
+      }, MCP_INITIAL_FETCH_FALLBACK_MS);
     }
   } catch (err) {
+    clearMcpFallbackTimer();
     state.loading = false;
     state.globalError = `无法连接到 MCP App 宿主：${err instanceof Error ? err.message : String(err)}`;
     render();

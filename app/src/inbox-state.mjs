@@ -15,6 +15,28 @@ function normalizeOptionalText(value) {
   return trimmed ? trimmed : null;
 }
 
+export const DEFAULT_SWARM_TAIL_LIMIT = 160;
+export const MAX_SWARM_TAIL_LIMIT = 1000;
+const SWARM_TAIL_STEPS = [160, 320, 500, 1000];
+
+/**
+ * Return the next swarm message tail window size in the step ladder
+ * (160 -> 320 -> 500 -> 1000), optionally jumping straight to a step covering desiredMin.
+ */
+export function getNextSwarmTailLimit(currentLimit = DEFAULT_SWARM_TAIL_LIMIT, desiredMin = null) {
+  const current = Number.isFinite(Number(currentLimit))
+    ? Number(currentLimit)
+    : DEFAULT_SWARM_TAIL_LIMIT;
+  const minTarget =
+    desiredMin !== null && desiredMin !== undefined && Number.isFinite(Number(desiredMin))
+      ? Math.max(current + 1, Number(desiredMin))
+      : current + 1;
+  for (const step of SWARM_TAIL_STEPS) {
+    if (step >= minTarget) return step;
+  }
+  return MAX_SWARM_TAIL_LIMIT;
+}
+
 function createDefaultSwarmUi() {
   return {
     subTab: 'members',
@@ -24,8 +46,9 @@ function createDefaultSwarmUi() {
     showKilled: false,
     expandAllEdges: false,
     hideInactiveGraph: false,
-    replayIndex: null,
+    replaySeq: null,
     highlightedSeq: null,
+    tailLimit: DEFAULT_SWARM_TAIL_LIMIT,
   };
 }
 
@@ -36,6 +59,7 @@ function resetSessionData(state) {
   state.steps = [];
   state.active = null;
   state.effort = null;
+  state.cwd = null;
   state.goal = null;
   state.goalSource = null;
   state.currentFocus = null;
@@ -45,8 +69,9 @@ function resetSessionData(state) {
   if (state.swarmUi && typeof state.swarmUi === 'object') {
     state.swarmUi.channel = 'all';
     state.swarmUi.senderFilter = null;
-    state.swarmUi.replayIndex = null;
+    state.swarmUi.replaySeq = null;
     state.swarmUi.highlightedSeq = null;
+    state.swarmUi.tailLimit = DEFAULT_SWARM_TAIL_LIMIT;
   } else {
     state.swarmUi = createDefaultSwarmUi();
   }
@@ -64,6 +89,7 @@ export function createInitialState() {
     conversationId: null,
     active: null, // boolean | null
     effort: null,
+    cwd: null,
     goal: null,
     goalSource: null,
     currentFocus: null,
@@ -84,6 +110,8 @@ export function createInitialState() {
     busyIds: new Set(),
     cardErrors: new Map(), // id -> string
     confirmClearIds: new Set(), // decision IDs awaiting second click to clear
+    expandedTaskIds: new Set(), // task keys whose <details class="task-desc"> is open
+    sendingCoordinatorSwarmIds: new Set(), // swarmKeys currently sending a coordinator message
     toast: null, // { type: 'info'|'success'|'warning'|'danger', text: string }
     globalError: null,
     hydratedMeta: false,
@@ -91,7 +119,7 @@ export function createInitialState() {
 }
 
 /**
- * Clear per-session ephemeral UI state (drafts, card errors, highlight, busy & clear-confirm sets).
+ * Clear per-session ephemeral UI state (drafts, card errors, highlight, busy, clear-confirm & expanded task sets).
  */
 export function resetSessionScopedState(state) {
   if (!state || typeof state !== 'object') return state;
@@ -99,6 +127,7 @@ export function resetSessionScopedState(state) {
   state.cardErrors?.clear?.();
   state.busyIds?.clear?.();
   state.confirmClearIds?.clear?.();
+  state.expandedTaskIds?.clear?.();
   state.highlightedId = null;
   return state;
 }
@@ -160,6 +189,10 @@ export function applyStructuredPayloadState(state, payload) {
     state.effort = payload.effort ?? null;
   }
 
+  if ('cwd' in payload) {
+    state.cwd = normalizeOptionalText(payload.cwd);
+  }
+
   if ('goal' in payload) {
     state.goal = normalizeOptionalText(payload.goal);
   }
@@ -200,6 +233,18 @@ export function applyStructuredPayloadState(state, payload) {
   if (Array.isArray(payload.tasks)) {
     state.tasks = [...payload.tasks];
     state.hydratedMeta = true;
+    if (state.expandedTaskIds && state.expandedTaskIds.size > 0) {
+      const liveKeys = new Set(
+        state.tasks
+          .map((t) => (t && typeof t === 'object' ? t.id || t.subject || '' : ''))
+          .filter(Boolean),
+      );
+      for (const key of Array.from(state.expandedTaskIds)) {
+        if (!liveKeys.has(key)) {
+          state.expandedTaskIds.delete(key);
+        }
+      }
+    }
   }
 
   if (Array.isArray(payload.subagents)) {
@@ -276,6 +321,8 @@ export function applyStructuredPayloadState(state, payload) {
       (Array.isArray(state.steps) && state.steps.length > 0)
     ) {
       state.activeTab = 'tasks';
+    } else if (state.swarm?.found === true) {
+      state.activeTab = 'swarm';
     }
   }
 
@@ -486,6 +533,7 @@ export function computeDataSignature(state) {
       conversationId: state.conversationId ?? null,
       active: state.active ?? null,
       effort: state.effort ?? null,
+      cwd: state.cwd ?? null,
       goal: state.goal ?? null,
       goalSource: state.goalSource ?? null,
       currentFocus: state.currentFocus ?? null,
@@ -525,8 +573,9 @@ export function applySwarmPayloadState(state, payload) {
     state.swarmEtag = null;
     state.swarmUi.channel = 'all';
     state.swarmUi.senderFilter = null;
-    state.swarmUi.replayIndex = null;
+    state.swarmUi.replaySeq = null;
     state.swarmUi.highlightedSeq = null;
+    state.swarmUi.tailLimit = DEFAULT_SWARM_TAIL_LIMIT;
 
     if (state.activeTab === 'swarm') {
       const { pendingItems } = partitionDecisions(state.items);
@@ -585,15 +634,13 @@ export function applySwarmPayloadState(state, payload) {
     }
   }
 
-  if (typeof state.swarmUi.replayIndex === 'number') {
-    const nonControlCount = messages.filter((m) => m && !m.isControl).length;
-    if (nonControlCount === 0) {
-      state.swarmUi.replayIndex = null;
-    } else if (state.swarmUi.replayIndex >= nonControlCount) {
-      state.swarmUi.replayIndex = nonControlCount - 1;
-    } else if (state.swarmUi.replayIndex < 0) {
-      state.swarmUi.replayIndex = 0;
-    }
+  if (typeof state.swarmUi.replaySeq === 'number' && Number.isFinite(state.swarmUi.replaySeq)) {
+    const channelMsgs = filterSwarmMessages(messages, {
+      channel: state.swarmUi.channel,
+      includeControl: false,
+    });
+    const pos = resolveReplayPosition(channelMsgs, state.swarmUi.replaySeq);
+    state.swarmUi.replaySeq = pos.isReplaying ? pos.seq : null;
   }
 
   const { pendingItems } = partitionDecisions(state.items);
@@ -601,11 +648,68 @@ export function applySwarmPayloadState(state, payload) {
     (Array.isArray(state.tasks) && state.tasks.length > 0) ||
     (Array.isArray(state.subagents) && state.subagents.length > 0) ||
     (Array.isArray(state.steps) && state.steps.length > 0);
-  if (!state.userSelectedTab && state.active !== true && pendingItems.length === 0 && !hasLeadTasks) {
+  if (!state.userSelectedTab && pendingItems.length === 0 && !hasLeadTasks) {
     state.activeTab = 'swarm';
   }
 
   return { changed: true };
+}
+
+/**
+ * Resolve replay anchor `replaySeq` against the current channel's non-control messages.
+ * Anchoring by `seq` keeps time-travel playback locked on the same message even when
+ * a sliding window (>160 messages) shifts left as new posts arrive.
+ */
+export function resolveReplayPosition(channelMessages, replaySeq) {
+  const list = Array.isArray(channelMessages) ? channelMessages : [];
+  if (list.length === 0) {
+    return { isReplaying: false, index: -1, seq: null, message: null };
+  }
+
+  if (replaySeq === null || replaySeq === undefined || !Number.isFinite(Number(replaySeq))) {
+    return { isReplaying: false, index: list.length - 1, seq: null, message: null };
+  }
+
+  const target = Number(replaySeq);
+  const exactIdx = list.findIndex((m) => m && Number.isFinite(Number(m.seq)) && Number(m.seq) === target);
+  if (exactIdx >= 0) {
+    return {
+      isReplaying: true,
+      index: exactIdx,
+      seq: Number(list[exactIdx].seq),
+      message: list[exactIdx],
+    };
+  }
+
+  const firstSeq = Number(list[0]?.seq);
+  const lastSeq = Number(list[list.length - 1]?.seq);
+  if (Number.isFinite(firstSeq) && target < firstSeq) {
+    return { isReplaying: true, index: 0, seq: firstSeq, message: list[0] };
+  }
+  if (Number.isFinite(lastSeq) && target > lastSeq) {
+    return {
+      isReplaying: true,
+      index: list.length - 1,
+      seq: lastSeq,
+      message: list[list.length - 1],
+    };
+  }
+
+  let clampedIdx = 0;
+  for (let i = 0; i < list.length; i += 1) {
+    const seq = Number(list[i]?.seq);
+    if (Number.isFinite(seq) && seq <= target) {
+      clampedIdx = i;
+    } else if (Number.isFinite(seq) && seq > target) {
+      break;
+    }
+  }
+  return {
+    isReplaying: true,
+    index: clampedIdx,
+    seq: Number(list[clampedIdx]?.seq),
+    message: list[clampedIdx],
+  };
 }
 
 /**
@@ -638,7 +742,17 @@ export function filterSwarmMessages(
       if (msgChannel !== channelFilter) continue;
     }
 
-    if (senderFilter && msg.agent !== senderFilter) continue;
+    if (senderFilter && msg.agent !== senderFilter) {
+      if (senderFilter.endsWith('-*')) {
+        const prefix = senderFilter.slice(0, -1).toLowerCase();
+        const agentLower = typeof msg.agent === 'string' ? msg.agent.toLowerCase() : '';
+        if (!agentLower.startsWith(prefix) || !/^\d+$/.test(agentLower.slice(prefix.length))) {
+          continue;
+        }
+      } else {
+        continue;
+      }
+    }
 
     if (query) {
       const agentStr = typeof msg.agent === 'string' ? msg.agent.toLowerCase() : '';
@@ -659,11 +773,13 @@ export function filterSwarmMessages(
 /**
  * Compute directed communication graph (and optional time-travel replay state)
  * from Swarm members and non-control board messages.
+ * In live mode (`maxSeq == null`) when full backend `snapshotEdges` are provided,
+ * reuses `snapshotEdges` directly (preserving early edges beyond the 160-message tail).
  */
 export function computeSwarmReplayGraph(
   members,
   messages,
-  { maxSeq = null, expandAll = false, hideInactive = false } = {},
+  { maxSeq = null, expandAll = false, hideInactive = false, snapshotEdges = null } = {},
 ) {
   const validMessages = (Array.isArray(messages) ? messages : []).filter(
     (m) => m && typeof m === 'object' && m.isControl !== true,
@@ -671,6 +787,7 @@ export function computeSwarmReplayGraph(
 
   const hasMaxSeq = maxSeq !== null && maxSeq !== undefined && Number.isFinite(Number(maxSeq));
   const limitSeq = hasMaxSeq ? Number(maxSeq) : null;
+  const useSnapshotEdges = !hasMaxSeq && Array.isArray(snapshotEdges) && snapshotEdges.length > 0;
 
   const windowMessages = hasMaxSeq
     ? validMessages.filter((m) => Number.isFinite(Number(m.seq)) && Number(m.seq) <= limitSeq)
@@ -757,7 +874,8 @@ export function computeSwarmReplayGraph(
     }
   }
 
-  // Second pass: accumulate edges (direct + viaAll)
+  // Second pass: accumulate edges either from backend full snapshotEdges (live mode)
+  // or directly from windowMessages (replay / single-channel mode).
   const edgeMap = new Map();
   const getOrCreateEdge = (from, to) => {
     const key = `${from}\u0000${to}`;
@@ -776,74 +894,106 @@ export function computeSwarmReplayGraph(
     return entry;
   };
 
-  const allKnownNodes = Array.from(nodeMap.values());
-  const channelSubscribers = new Map();
-  for (const node of allKnownNodes) {
-    if (node.status === 'killed' || node.isRoleWorker || !Array.isArray(node.channels)) continue;
-    for (const rawCh of node.channels) {
-      if (typeof rawCh !== 'string') continue;
-      const ch = rawCh.trim();
-      if (!ch || ch === '*') continue;
-      let subs = channelSubscribers.get(ch);
-      if (!subs) {
-        subs = new Set();
-        channelSubscribers.set(ch, subs);
+  if (useSnapshotEdges) {
+    for (const raw of snapshotEdges) {
+      if (!raw || typeof raw !== 'object') continue;
+      const from = typeof raw.from === 'string' ? raw.from.trim() : '';
+      const to = typeof raw.to === 'string' ? raw.to.trim() : '';
+      if (!from || !to || from === to) continue;
+
+      const directVal = Number.isFinite(Number(raw.direct)) ? Math.max(0, Number(raw.direct)) : 0;
+      const viaAllVal = Number.isFinite(Number(raw.viaAll)) ? Math.max(0, Number(raw.viaAll)) : 0;
+      const countVal = Number.isFinite(Number(raw.count)) ? Math.max(0, Number(raw.count)) : directVal + viaAllVal;
+      const effDirect = directVal === 0 && viaAllVal === 0 && countVal > 0 ? countVal : directVal;
+      const effViaAll = viaAllVal;
+
+      const fromNode = ensureNode(from);
+      ensureNode(to);
+      if (effDirect > 0) {
+        spokenInWindow.add(from);
+        directMentionedInWindow.add(to);
       }
-      subs.add(node.name);
+      if (effViaAll > 0 && fromNode && effViaAll > fromNode.allPosts) {
+        fromNode.allPosts = effViaAll;
+      }
+
+      const entry = getOrCreateEdge(from, to);
+      entry.direct += effDirect;
+      entry.viaAll += effViaAll;
     }
   }
 
-  for (const msg of windowMessages) {
-    const from = typeof msg.agent === 'string' ? msg.agent.trim() : '';
-    if (!from) continue;
-    const isCurrentStep = activeMessage !== null && msg === activeMessage;
+  const allKnownNodes = Array.from(nodeMap.values());
 
-    const directTargets = new Set();
-    if (Array.isArray(msg.mentions)) {
-      for (const rawTarget of msg.mentions) {
-        const target = typeof rawTarget === 'string' ? rawTarget.trim() : '';
-        if (!target || target === from || directTargets.has(target)) continue;
-        directTargets.add(target);
+  if (!useSnapshotEdges) {
+    const channelSubscribers = new Map();
+    for (const node of allKnownNodes) {
+      if (node.status === 'killed' || node.isRoleWorker || !Array.isArray(node.channels)) continue;
+      for (const rawCh of node.channels) {
+        if (typeof rawCh !== 'string') continue;
+        const ch = rawCh.trim();
+        if (!ch || ch === '*') continue;
+        let subs = channelSubscribers.get(ch);
+        if (!subs) {
+          subs = new Set();
+          channelSubscribers.set(ch, subs);
+        }
+        subs.add(node.name);
       }
     }
-    if (Array.isArray(msg.channelMentions)) {
-      for (const rawCh of msg.channelMentions) {
-        const ch = typeof rawCh === 'string' ? rawCh.trim() : '';
-        const subs = ch ? channelSubscribers.get(ch) : null;
-        if (!subs) continue;
-        for (const target of subs) {
-          if (target !== from) {
-            directTargets.add(target);
+
+    for (const msg of windowMessages) {
+      const from = typeof msg.agent === 'string' ? msg.agent.trim() : '';
+      if (!from) continue;
+      const isCurrentStep = activeMessage !== null && msg === activeMessage;
+
+      const directTargets = new Set();
+      if (Array.isArray(msg.mentions)) {
+        for (const rawTarget of msg.mentions) {
+          const target = typeof rawTarget === 'string' ? rawTarget.trim() : '';
+          if (!target || target === from || directTargets.has(target)) continue;
+          directTargets.add(target);
+        }
+      }
+      if (Array.isArray(msg.channelMentions)) {
+        for (const rawCh of msg.channelMentions) {
+          const ch = typeof rawCh === 'string' ? rawCh.trim() : '';
+          const subs = ch ? channelSubscribers.get(ch) : null;
+          if (!subs) continue;
+          for (const target of subs) {
+            if (target !== from) {
+              directTargets.add(target);
+            }
           }
         }
       }
-    }
 
-    for (const target of directTargets) {
-      const edge = getOrCreateEdge(from, target);
-      edge.direct += 1;
-      if (isCurrentStep) {
-        edge.activeDirect = true;
-      }
-    }
-
-    if (msg.all === true) {
-      for (const candidate of allKnownNodes) {
-        const target = candidate.name;
-        if (target === from || directTargets.has(target)) continue;
-        if (candidate.isRoleWorker) continue;
-        // Skip killed members that had zero direct participation in the window
-        if (
-          candidate.status === 'killed' &&
-          !spokenInWindow.has(target) &&
-          !directMentionedInWindow.has(target)
-        ) {
-          continue;
-        }
+      for (const target of directTargets) {
         const edge = getOrCreateEdge(from, target);
-        edge.viaAll += 1;
+        edge.direct += 1;
         if (isCurrentStep) {
-          edge.activeViaAll = true;
+          edge.activeDirect = true;
+        }
+      }
+
+      if (msg.all === true) {
+        for (const candidate of allKnownNodes) {
+          const target = candidate.name;
+          if (target === from || directTargets.has(target)) continue;
+          if (candidate.isRoleWorker) continue;
+          // Skip killed members that had zero direct participation in the window
+          if (
+            candidate.status === 'killed' &&
+            !spokenInWindow.has(target) &&
+            !directMentionedInWindow.has(target)
+          ) {
+            continue;
+          }
+          const edge = getOrCreateEdge(from, target);
+          edge.viaAll += 1;
+          if (isCurrentStep) {
+            edge.activeViaAll = true;
+          }
         }
       }
     }
@@ -896,7 +1046,11 @@ export function computeSwarmReplayGraph(
   const visibleNodes = [];
   const visibleNodeNames = new Set();
   for (const node of allKnownNodes) {
-    const participated = spokenInWindow.has(node.name) || directMentionedInWindow.has(node.name);
+    const hasHistoricalPosts = useSnapshotEdges && Number(node.posts) > 0;
+    const participated =
+      spokenInWindow.has(node.name) ||
+      directMentionedInWindow.has(node.name) ||
+      hasHistoricalPosts;
     const isActiveNode = activeNodeNames.has(node.name);
 
     // Hide narrator/monitor role workers unless they actually participated or are active
@@ -1161,4 +1315,254 @@ export function mapSidecarCssVariables(cssVars) {
   }
 
   return mapped;
+}
+
+const NON_TEXT_INPUT_TYPES = new Set([
+  'checkbox',
+  'radio',
+  'button',
+  'submit',
+  'reset',
+  'range',
+  'color',
+  'file',
+]);
+
+/**
+ * Return true only when `el` is an active text-editing control (textarea, contentEditable,
+ * or text-like <input>). Returns false for checkboxes, radios, range sliders, selects, etc.
+ */
+export function isTextEditingTarget(el) {
+  if (!el || typeof el !== 'object') return false;
+  if (el.isContentEditable === true) return true;
+  if (typeof el.tagName !== 'string') return false;
+  const tag = el.tagName.toUpperCase();
+  if (tag === 'TEXTAREA') return true;
+  if (tag === 'INPUT') {
+    const rawType =
+      typeof el.type === 'string' && el.type.trim()
+        ? el.type
+        : typeof el.getAttribute === 'function'
+          ? el.getAttribute('type') || 'text'
+          : 'text';
+    const inputType = String(rawType).trim().toLowerCase() || 'text';
+    return !NON_TEXT_INPUT_TYPES.has(inputType);
+  }
+  return false;
+}
+
+/**
+ * Format timestamp (epoch ms, Date, ISO 8601, or space-separated "YYYY-MM-DD HH:MM:SS")
+ * for compact display ("HH:MM" if same day, else "MM-DD HH:MM").
+ * Replaces the space separator with "T" so Safari/WebKit never produces Invalid Date.
+ */
+export function formatTime(input, now = new Date()) {
+  if (input === null || input === undefined || input === '') return '';
+
+  let d;
+  if (typeof input === 'number') {
+    if (!Number.isFinite(input) || input <= 0) return '';
+    d = new Date(input);
+  } else if (input instanceof Date) {
+    d = input;
+  } else if (typeof input === 'string') {
+    let s = input.trim();
+    if (!s) return '';
+    if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(s)) {
+      s = s.replace(/^(\d{4}-\d{2}-\d{2})\s+/, '$1T');
+      s = s.replace(/\s+UTC$/i, 'Z');
+      s = s.replace(/\s+([+-]\d{2}:?\d{2}|[Zz])$/, '$1');
+    }
+    d = new Date(s);
+  } else {
+    return '';
+  }
+
+  if (Number.isNaN(d.getTime())) return '';
+
+  const refNow = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const sameDay =
+    d.getFullYear() === refNow.getFullYear() &&
+    d.getMonth() === refNow.getMonth() &&
+    d.getDate() === refNow.getDate();
+  if (sameDay) return `${hh}:${mm}`;
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const da = String(d.getDate()).padStart(2, '0');
+  return `${mo}-${da} ${hh}:${mm}`;
+}
+
+/**
+ * Compute dynamic Sidecar aux-pane tab title based on current inbox & Swarm status.
+ * Returns null to restore the default tab title ("Lead 看板").
+ */
+export function computeDynamicTabTitle(state) {
+  if (!state || typeof state !== 'object') return null;
+
+  const { pendingItems } = partitionDecisions(state.items);
+  if (pendingItems.length > 0) {
+    return `Lead · ${pendingItems.length} 待拍板`;
+  }
+
+  const swarm = state.swarm;
+  if (swarm && swarm.found === true) {
+    let working = 0;
+    let active = 0;
+    if (swarm.counts && typeof swarm.counts === 'object') {
+      working = Number(swarm.counts.working) || 0;
+      active = Number(swarm.counts.active) || 0;
+    } else if (Array.isArray(swarm.members)) {
+      for (const m of swarm.members) {
+        if (!m || isSwarmRoleWorker(m)) continue;
+        if (m.status === 'working') working += 1;
+        if (m.status !== 'killed') active += 1;
+      }
+    }
+    if (state.activeTab === 'swarm' || working > 0) {
+      return working > 0 ? `蜂群 · ${working} 运行中` : `蜂群 · ${active} 人`;
+    }
+  }
+
+  if (state.active === true) {
+    const runningTasks = (Array.isArray(state.tasks) ? state.tasks : []).filter(
+      (t) => t && t.status === 'in_progress',
+    ).length;
+    const runningSubagents = (Array.isArray(state.subagents) ? state.subagents : []).filter(
+      (s) => s && s.status === 'running',
+    ).length;
+    const runningTotal = runningTasks + runningSubagents;
+    if (runningTotal > 0) {
+      return `Lead · ${runningTotal} 运行中`;
+    }
+  }
+
+  return null;
+}
+
+const GLOB_CHAR_RE = /[*?[\]{}]/;
+const OTHER_URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const WINDOWS_ABS_RE = /^[a-zA-Z]:[\\/]/;
+const EXTENSIONLESS_FILENAMES = new Set([
+  'Makefile',
+  'Dockerfile',
+  'LICENSE',
+  'README',
+  'CHANGELOG',
+  'Procfile',
+  'Justfile',
+  'Gemfile',
+  'Rakefile',
+  'Jenkinsfile',
+]);
+
+function normalizePathSegments(rawPath, { decode = false } = {}) {
+  const parts = rawPath.split(/[\\/]+/);
+  const stack = [];
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (stack.length > 0) stack.pop();
+      continue;
+    }
+    if (decode) {
+      try {
+        stack.push(decodeURIComponent(part));
+      } catch {
+        stack.push(part);
+      }
+    } else {
+      stack.push(part);
+    }
+  }
+  return stack;
+}
+
+function stripLineLocationSuffix(raw) {
+  let out = raw;
+  // Strip #L10, #L10-L20, #L10-20, #10
+  out = out.replace(/#L?\d+(?:-L?\d+)?$/i, '');
+  // Strip :42 or :42:10 (while preserving Windows drive letter like C:\foo)
+  out = out.replace(/(?<!^[a-zA-Z]):\d+(?::\d+)?$/, '');
+  return out.trim();
+}
+
+/**
+ * Parse a reference string into a `file://` URI suitable for `toggleAuxPane({ tabType: 'fileView', uri })`.
+ * Supports absolute POSIX/Windows paths, existing `file://` URIs, and relative file paths resolved against `cwd`.
+ * Strips `#L10-L20` / `:42` suffixes; rejects URLs, pure directories (ending with `/`), `.`/`..`, and glob patterns.
+ */
+export function parseFileUriForAuxPane(rawRef, cwd = null) {
+  if (typeof rawRef !== 'string') return null;
+  let ref = rawRef.trim();
+  if (!ref || /[\r\n\0]/.test(ref)) return null;
+
+  if (/^https?:\/\//i.test(ref)) return null;
+
+  let fromFileUri = false;
+  if (/^file:\/\//i.test(ref)) {
+    fromFileUri = true;
+    ref = ref.slice(7);
+    if (ref.startsWith('localhost/')) {
+      ref = ref.slice('localhost'.length);
+    }
+    // file:///C:/... -> C:/...
+    if (/^\/[a-zA-Z]:[\\/]/.test(ref)) {
+      ref = ref.slice(1);
+    }
+  } else if (OTHER_URI_SCHEME_RE.test(ref)) {
+    return null;
+  }
+
+  ref = stripLineLocationSuffix(ref);
+  if (!ref) return null;
+
+  if (GLOB_CHAR_RE.test(ref)) return null;
+  if (ref.endsWith('/') || ref.endsWith('\\')) return null;
+  if (ref === '.' || ref === '..' || /(?:^|[\\/])\.\.?$/.test(ref)) return null;
+
+  // Absolute Windows path
+  if (WINDOWS_ABS_RE.test(ref)) {
+    const drive = ref.slice(0, 2);
+    const rest = ref.slice(2);
+    const segments = normalizePathSegments(rest, { decode: fromFileUri });
+    if (segments.length === 0) return null;
+    return `file:///${drive}/${segments.map((s) => encodeURIComponent(s)).join('/')}`;
+  }
+
+  // Absolute POSIX path
+  if (ref.startsWith('/')) {
+    const segments = normalizePathSegments(ref, { decode: fromFileUri });
+    if (segments.length === 0) return null;
+    return `file:///${segments.map((s) => encodeURIComponent(s)).join('/')}`;
+  }
+
+  if (fromFileUri) return null;
+
+  // Reject bare prose without path separators or file extensions (e.g. "设计评审" or "RFC 123")
+  if (!ref.includes('/') && !ref.includes('\\') && !ref.includes('.') && !EXTENSIONLESS_FILENAMES.has(ref)) {
+    return null;
+  }
+
+  // Relative path requires a valid absolute cwd
+  if (typeof cwd !== 'string') return null;
+  const cleanCwd = cwd.trim();
+  if (!cleanCwd || /[\r\n\0]/.test(cleanCwd)) return null;
+
+  if (WINDOWS_ABS_RE.test(cleanCwd)) {
+    const drive = cleanCwd.slice(0, 2);
+    const combined = `${cleanCwd.slice(2)}/${ref}`;
+    const segments = normalizePathSegments(combined);
+    if (segments.length === 0) return null;
+    return `file:///${drive}/${segments.map((s) => encodeURIComponent(s)).join('/')}`;
+  }
+
+  if (cleanCwd.startsWith('/')) {
+    const combined = `${cleanCwd}/${ref}`;
+    const segments = normalizePathSegments(combined);
+    if (segments.length === 0) return null;
+    return `file:///${segments.map((s) => encodeURIComponent(s)).join('/')}`;
+  }
+
+  return null;
 }

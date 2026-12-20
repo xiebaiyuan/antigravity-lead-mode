@@ -331,3 +331,63 @@ if (typeof module.registerHooks === 'function') {
     }
   });
 });
+
+test('pre-invocation subprocess: resolves dataDir via ANTIGRAVITY_APP_DATA_DIR & ANTIGRAVITY_SIDECAR_APP_DATA_DIR and honors ANTIGRAVITY_CONVERSATION_ID fallback', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lead-pre-appdata-'));
+  try {
+    const appDataA = path.join(tmpRoot, 'app-data-a');
+    const sidecarAppDataB = path.join(tmpRoot, 'sidecar-app-data-b');
+    const dataDirA = path.join(appDataA, 'plugin_data', 'antigravity-lead-mode');
+    const dataDirB = path.join(sidecarAppDataB, 'plugin_data', 'antigravity-lead-mode');
+    const convA = 'conv-pre-appdata-a';
+    const convB = 'conv-pre-sidecar-b';
+
+    activateLeadMode({ conversationId: convA, effort: 'eff-appdata' }, dataDirA);
+    activateLeadMode({ conversationId: convB, effort: 'eff-sidecar-app' }, dataDirB);
+
+    const buildCleanEnv = (overrides) => {
+      const env = { ...process.env };
+      delete env.LEAD_MODE_DATA_DIR;
+      delete env.PLUGIN_DATA;
+      delete env.ANTIGRAVITY_APP_DATA_DIR;
+      delete env.ANTIGRAVITY_SIDECAR_APP_DATA_DIR;
+      delete env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+      delete env.ANTIGRAVITY_SOURCE_METADATA;
+      delete env.ANTIGRAVITY_CONVERSATION_ID;
+      delete env.ANTIGRAVITY_ROOT_CONVERSATION_ID;
+      return { ...env, ...overrides };
+    };
+
+    // 1. ANTIGRAVITY_APP_DATA_DIR derivation + ANTIGRAVITY_CONVERSATION_ID fallback
+    const procA = spawnSync(process.execPath, [PRE_INVOCATION_SCRIPT], {
+      cwd: PLUGIN_ROOT,
+      input: JSON.stringify({ invocationNum: 0 }),
+      encoding: 'utf8',
+      env: buildCleanEnv({
+        ANTIGRAVITY_APP_DATA_DIR: appDataA,
+        ANTIGRAVITY_CONVERSATION_ID: convA,
+      }),
+    });
+    assert.equal(procA.status, 0, procA.stderr);
+    const outA = JSON.parse(procA.stdout.trim());
+    assert.equal(outA.injectSteps?.length, 1);
+    assert.match(outA.injectSteps[0].systemMessage.systemMessage, /eff-appdata/);
+
+    // 2. ANTIGRAVITY_SIDECAR_APP_DATA_DIR takes priority over ANTIGRAVITY_APP_DATA_DIR
+    const procB = spawnSync(process.execPath, [PRE_INVOCATION_SCRIPT], {
+      cwd: PLUGIN_ROOT,
+      input: JSON.stringify({ conversationId: convB, invocationNum: 0 }),
+      encoding: 'utf8',
+      env: buildCleanEnv({
+        ANTIGRAVITY_SIDECAR_APP_DATA_DIR: sidecarAppDataB,
+        ANTIGRAVITY_APP_DATA_DIR: appDataA,
+      }),
+    });
+    assert.equal(procB.status, 0, procB.stderr);
+    const outB = JSON.parse(procB.stdout.trim());
+    assert.equal(outB.injectSteps?.length, 1);
+    assert.match(outB.injectSteps[0].systemMessage.systemMessage, /eff-sidecar-app/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

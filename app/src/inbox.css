@@ -801,6 +801,38 @@ body {
   white-space: nowrap;
 }
 
+.ref-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.ref-chip.is-clickable {
+  align-self: flex-start;
+  cursor: pointer;
+  color: var(--color-text-info, var(--fb-text-info));
+  border-color: var(--color-border-info, var(--fb-border-info));
+  background: var(--color-background-info, var(--fb-bg-info));
+  transition: border-color 0.12s ease, opacity 0.12s ease, background-color 0.12s ease;
+}
+
+.ref-chip.is-clickable:hover {
+  border-color: var(--color-ring-primary, var(--fb-ring-primary));
+  opacity: 0.92;
+}
+
+.ref-chip.is-clickable:focus-visible {
+  outline: 2px solid var(--color-ring-primary, var(--fb-ring-primary));
+  outline-offset: 1px;
+}
+
+.chip-open-icon {
+  flex-shrink: 0;
+  font-size: 10px;
+  opacity: 0.85;
+}
+
 /* Options */
 .option-list {
   display: flex;
@@ -1357,6 +1389,28 @@ body {
   color: var(--color-text-secondary, var(--fb-text-secondary));
 }
 
+.scope-chip-clickable {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  color: var(--color-text-info, var(--fb-text-info));
+  border-color: var(--color-border-info, var(--fb-border-info));
+  background: var(--color-background-info, var(--fb-bg-info));
+  line-height: 1.4;
+  transition: border-color 0.12s ease, opacity 0.12s ease;
+}
+
+.scope-chip-clickable:hover {
+  border-color: var(--color-ring-primary, var(--fb-ring-primary));
+  opacity: 0.92;
+}
+
+.scope-chip-clickable:focus-visible {
+  outline: 2px solid var(--color-ring-primary, var(--fb-ring-primary));
+  outline-offset: 1px;
+}
+
 /* Empty & Loading States */
 .empty-state {
   padding: 22px 16px;
@@ -1670,8 +1724,19 @@ body {
   border-style: dashed;
 }
 
+.swarm-member-card.is-stuck:not(.has-failure) {
+  border-color: var(--color-border-warning, var(--fb-border-warning));
+}
+
 .swarm-member-card.has-failure {
   border-color: var(--color-border-danger, var(--fb-border-danger));
+}
+
+.badge-stuck {
+  background: var(--color-background-warning, var(--fb-bg-warning));
+  color: var(--color-text-warning, var(--fb-text-warning));
+  border-color: var(--color-border-warning, var(--fb-border-warning));
+  font-weight: 600;
 }
 
 .swarm-member-head {
@@ -1948,6 +2013,21 @@ body {
 }
 
 .swarm-truncated-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+
+.swarm-truncated-text {
+  min-width: 0;
+}
+
+.swarm-load-more-btn {
+  flex-shrink: 0;
+  padding: 2px 8px;
   font-size: 11px;
 }
 

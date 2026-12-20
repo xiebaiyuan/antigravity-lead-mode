@@ -5,19 +5,96 @@ import path from 'node:path';
 import { isMainModule, readStdin } from '../lib/cli-utils.mjs';
 
 const UNRESOLVED_PLACEHOLDER_RE = /\$\{[A-Z0-9_]+\}/;
+const PLUGIN_DATA_DIR_NAME = 'antigravity-lead-mode';
+const MAX_EXEC_DATA_DIR_ASCENT = 6;
 
 let stateMod = null;
 let decisionsMod = null;
 
-function resolveDataDirFast(env = process.env) {
-  const candidates = [env?.LEAD_MODE_DATA_DIR, env?.PLUGIN_DATA];
-  for (const raw of candidates) {
-    if (typeof raw !== 'string') continue;
-    const trimmed = raw.trim();
-    if (!trimmed || UNRESOLVED_PLACEHOLDER_RE.test(trimmed)) continue;
-    return path.resolve(trimmed);
+function cleanEnvPathFast(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || UNRESOLVED_PLACEHOLDER_RE.test(trimmed)) return null;
+  return path.resolve(trimmed);
+}
+
+function deriveAppDataDirFromExecDirFast(execDataDir) {
+  if (!execDataDir) return null;
+  let current = execDataDir;
+  for (let depth = 0; depth <= MAX_EXEC_DATA_DIR_ASCENT; depth += 1) {
+    if (path.basename(current) === 'sidecar_data') {
+      const parent = path.dirname(current);
+      if (parent && parent !== current) {
+        return parent;
+      }
+    }
+    try {
+      const brainPath = path.join(current, 'brain');
+      if (fs.existsSync(brainPath) && fs.statSync(brainPath).isDirectory()) {
+        return current;
+      }
+    } catch {
+      // Ignore filesystem stat errors while probing ancestors
+    }
+    const parent = path.dirname(current);
+    if (!parent || parent === current) break;
+    current = parent;
   }
-  return path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'antigravity-lead-mode');
+  return null;
+}
+
+function resolveDataDirFast(env = process.env) {
+  const directCandidates = [env?.LEAD_MODE_DATA_DIR, env?.PLUGIN_DATA];
+  for (const raw of directCandidates) {
+    const cleaned = cleanEnvPathFast(raw);
+    if (cleaned) return cleaned;
+  }
+
+  const appDataCandidates = [
+    env?.ANTIGRAVITY_SIDECAR_APP_DATA_DIR,
+    env?.ANTIGRAVITY_APP_DATA_DIR,
+  ];
+  for (const raw of appDataCandidates) {
+    const appDataDir = cleanEnvPathFast(raw);
+    if (appDataDir) {
+      return path.join(appDataDir, 'plugin_data', PLUGIN_DATA_DIR_NAME);
+    }
+  }
+
+  const execDataDir = cleanEnvPathFast(env?.ANTIGRAVITY_EXECUTABLE_DATA_DIR);
+  if (execDataDir) {
+    const derivedAppData = deriveAppDataDirFromExecDirFast(execDataDir);
+    if (derivedAppData) {
+      return path.join(derivedAppData, 'plugin_data', PLUGIN_DATA_DIR_NAME);
+    }
+  }
+
+  const homeDir = os.homedir();
+  const legacyDefault = path.join(homeDir, '.gemini', 'config', 'plugin-data', PLUGIN_DATA_DIR_NAME);
+  let legacyExists = false;
+  try {
+    legacyExists = fs.existsSync(legacyDefault);
+  } catch {
+    legacyExists = false;
+  }
+
+  if (!legacyExists) {
+    const knownCandidates = [
+      path.join(homeDir, '.gemini', 'antigravity', 'plugin_data', PLUGIN_DATA_DIR_NAME),
+      path.join(homeDir, '.gemini', 'antigravity-ide', 'plugin_data', PLUGIN_DATA_DIR_NAME),
+    ];
+    for (const candidate of knownCandidates) {
+      try {
+        if (fs.existsSync(candidate)) {
+          return candidate;
+        }
+      } catch {
+        // Ignore probe error
+      }
+    }
+  }
+
+  return legacyDefault;
 }
 
 function hasSessionsDir(dataDir) {

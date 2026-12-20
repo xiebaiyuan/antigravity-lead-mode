@@ -6,13 +6,16 @@ import test from 'node:test';
 import {
   DEFAULT_MAX_BYTES,
   MAX_SUMMARY_LEN,
+  clearActivityCache,
   discoverSubagents,
   extractFirstMeaningfulLine,
   extractSessionSummaryFromTranscript,
+  getActivityCacheStats,
   getTranscriptPath,
   inspectSubagentsStatus,
   readRecentActivity,
   readTailLines,
+  resolveAppDataDir,
   unwrapTranscriptArg,
 } from '../lib/activity.mjs';
 
@@ -776,5 +779,128 @@ test('activity: extractSessionSummaryFromTranscript extracts and normalizes upda
 
     const resMulti = extractSessionSummaryFromTranscript(convMulti, appDataDir);
     assert.deepEqual(resMulti.steps, finalSteps);
+  });
+});
+
+test('activity: resolveAppDataDir prioritizes ANTIGRAVITY_SIDECAR_APP_DATA_DIR and ignores unresolved placeholders', () => {
+  const sidecarDir = path.join(os.tmpdir(), 'agy-sidecar-app-data');
+  const appDir = path.join(os.tmpdir(), 'agy-regular-app-data');
+  const defaultDir = path.join(os.homedir(), '.gemini', 'antigravity');
+
+  assert.equal(
+    resolveAppDataDir({
+      ANTIGRAVITY_SIDECAR_APP_DATA_DIR: sidecarDir,
+      ANTIGRAVITY_APP_DATA_DIR: appDir,
+    }),
+    path.resolve(sidecarDir),
+  );
+  assert.equal(
+    resolveAppDataDir({
+      ANTIGRAVITY_SIDECAR_APP_DATA_DIR: '${ANTIGRAVITY_SIDECAR_APP_DATA_DIR}',
+      ANTIGRAVITY_APP_DATA_DIR: appDir,
+    }),
+    path.resolve(appDir),
+  );
+  assert.equal(
+    resolveAppDataDir({
+      ANTIGRAVITY_SIDECAR_APP_DATA_DIR: '',
+      ANTIGRAVITY_APP_DATA_DIR: '${ANTIGRAVITY_APP_DATA_DIR}',
+    }),
+    defaultDir,
+  );
+  assert.equal(resolveAppDataDir({}), defaultDir);
+});
+
+test('activity: discoverSubagents & extractSessionSummaryFromTranscript cache by (path, mtimeMs, size), clone results, and invalidate on change/delete', () => {
+  withTempAppData((appDataDir) => {
+    clearActivityCache();
+    const rootId = 'root-cache-test';
+    const trPath = writeTranscript(appDataDir, rootId, [
+      {
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        created_at: '2026-12-16T10:00:00Z',
+        content: '<USER_REQUEST>缓存校验任务</USER_REQUEST>',
+      },
+      {
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-16T10:00:01Z',
+        tool_calls: [
+          { name: 'update_focus', args: { focus: JSON.stringify('初始焦点') } },
+          {
+            name: 'invoke_subagent',
+            args: { TypeName: JSON.stringify('self'), Role: JSON.stringify('Worker A') },
+          },
+        ],
+      },
+      {
+        type: 'GENERIC',
+        created_at: '2026-12-16T10:00:02Z',
+        content: 'Created the following subagent:\n{"conversationId":"sub-cache-1"}',
+      },
+    ]);
+
+    // 1. First calls read from disk
+    const d1 = discoverSubagents(rootId, appDataDir);
+    const s1 = extractSessionSummaryFromTranscript(rootId, appDataDir);
+    assert.equal(d1.subagents.length, 1);
+    assert.equal(s1.currentFocus, '初始焦点');
+    const st1 = getActivityCacheStats();
+    assert.equal(st1.discoverReads, 1);
+    assert.equal(st1.discoverHits, 0);
+    assert.equal(st1.summaryReads, 1);
+    assert.equal(st1.summaryHits, 0);
+
+    // Mutate returned objects to confirm defensive cloning protects cache
+    d1.subagents[0].role = 'MUTATED';
+    s1.steps.push({ title: 'injected', status: 'done' });
+
+    // 2. Second calls hit cache without re-reading
+    const d2 = discoverSubagents(rootId, appDataDir);
+    const s2 = extractSessionSummaryFromTranscript(rootId, appDataDir);
+    assert.equal(d2.subagents[0].role, 'Worker A');
+    assert.deepEqual(s2.steps, []);
+    const st2 = getActivityCacheStats();
+    assert.equal(st2.discoverReads, 1);
+    assert.equal(st2.discoverHits, 1);
+    assert.equal(st2.summaryReads, 1);
+    assert.equal(st2.summaryHits, 1);
+
+    // 3. Appending to transcript invalidates cache and re-reads
+    fs.appendFileSync(
+      trPath,
+      `${JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-16T10:01:00Z',
+        tool_calls: [
+          { name: 'update_focus', args: { focus: JSON.stringify('更新后的焦点') } },
+          {
+            name: 'invoke_subagent',
+            args: { TypeName: JSON.stringify('research'), Role: JSON.stringify('Worker B') },
+          },
+        ],
+      })}\n${JSON.stringify({
+        type: 'GENERIC',
+        created_at: '2026-12-16T10:01:01Z',
+        content: 'Created the following subagent:\n{"conversationId":"sub-cache-2"}',
+      })}\n`,
+      'utf8',
+    );
+    const d3 = discoverSubagents(rootId, appDataDir);
+    const s3 = extractSessionSummaryFromTranscript(rootId, appDataDir);
+    assert.equal(d3.subagents.length, 2);
+    assert.equal(s3.currentFocus, '更新后的焦点');
+    const st3 = getActivityCacheStats();
+    assert.equal(st3.discoverReads, 2);
+    assert.equal(st3.summaryReads, 2);
+
+    // 4. Deleting file invalidates cache and degrades cleanly
+    fs.unlinkSync(trPath);
+    assert.equal(discoverSubagents(rootId, appDataDir).exists, false);
+    assert.deepEqual(extractSessionSummaryFromTranscript(rootId, appDataDir), {
+      firstUserRequest: null,
+      currentFocus: null,
+      steps: [],
+    });
   });
 });

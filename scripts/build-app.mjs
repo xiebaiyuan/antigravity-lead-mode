@@ -26,8 +26,6 @@ function escapeInlineStyle(css) {
 const MAX_RECOMMENDED_BYTES = 450 * 1024;
 
 async function build() {
-  let zodLocaleTrimHits = 0;
-
   const jsResult = await esbuild.build({
     entryPoints: [SRC_JS],
     absWorkingDir: APP_DIR,
@@ -40,27 +38,7 @@ async function build() {
     treeShaking: true,
     minify: true,
     legalComments: 'none',
-    plugins: [
-      {
-        name: 'trim-unused-zod-locales',
-        setup(buildApi) {
-          buildApi.onLoad({ filter: /zod[\\/]v4[\\/]locales[\\/]index\.js$/ }, () => {
-            zodLocaleTrimHits += 1;
-            return {
-              contents: 'export { default as en } from "./en.js";',
-              loader: 'js',
-            };
-          });
-        },
-      },
-    ],
   });
-
-  if (zodLocaleTrimHits === 0) {
-    console.error(
-      '[build-app] WARNING: trim-unused-zod-locales matched 0 files. zod internal locale path may have changed and bundle trimming may be ineffective.',
-    );
-  }
 
   if (!jsResult.outputFiles || jsResult.outputFiles.length === 0) {
     throw new Error('esbuild produced no JavaScript output');
@@ -102,7 +80,7 @@ async function build() {
   }
 
   console.log(
-    `[build-app] Built ${path.relative(ROOT_DIR, OUT_HTML)} (${kb} KB / ${bytes} bytes | js: ${jsBytes} B, css: ${cssBytes} B, modules: ${inputModuleCount}, zod locale trims: ${zodLocaleTrimHits})`,
+    `[build-app] Built ${path.relative(ROOT_DIR, OUT_HTML)} (${kb} KB / ${bytes} bytes | js: ${jsBytes} B, css: ${cssBytes} B, modules: ${inputModuleCount})`,
   );
 }
 

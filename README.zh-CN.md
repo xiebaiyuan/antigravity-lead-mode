@@ -20,10 +20,10 @@ Google Antigravity 原生 Lead 工作法插件：Lead 亲自把关需求、拆�
   - **共享任务板**：`lead_task_create`、`lead_task_update`、`lead_task_list`，支持 `priority`（`main` / `support` / `side`）、`blocked_by` 依赖与内置 `write_scope` 重叠冲突检测。
   - **非阻塞待决策收件箱 + MCP App 侧边栏**：`lead_decision_post`（支持 `single` / `multi` / `freeform`，编号 `dec-1`、`dec-2`…）、`lead_decision_list`（在侧边栏渲染可交互的**「Lead 决策箱」**面板，展示当前目标与焦点——目标自动按 `goal` → `anchor.md` → 首条用户请求回退，并同步呈现 `update_steps` 实时步骤进度、共享任务板、实时子代理成员状态与待决策项，支持激活态 5s 静默自动同步与多活跃会话切换）、`lead_decision_answer`、`lead_decision_clear`。
   - **子代理只读活动观测**：`lead_activity`（发现子代理并有界读取 `<appDataDir>/brain/<subagent-id>/.system_generated/logs/transcript.jsonl`，仅用于怀疑卡死时排障，严禁轮询进度）。
-- **Lead + Swarm 统一 Sidecar 侧边看板——「Lead 看板」（`sidecars/lead_panel/`）**：与 MCP App 复用同一份单文件前端（`app/inbox.html` 双运行时）。Sidecar 存活期间（经 PID 存活探测确认），`lead_mode_activate`、`lead_mode_status`、`lead_task_*` 与 `lead_decision_*` 返回 `openPanel`，在激活、派发任务或投决策的回复末尾附带与 `/swarm` 同款的一键胶囊 `[打开 Lead 看板](sidecar://antigravity-lead-mode/lead_panel/)`；未开启 Sidecar 时返回 `openPanel: null`，零死链并自动回退到 MCP App `lead_decision_list`。Sidecar 下还支持宿主主题同步、点击成员卡片直跳会话（`toggleConversation`），并内建零干扰的 **Swarm 统一观测**：
+- **Lead + Swarm 统一 Sidecar 侧边看板——「Lead 看板」（`sidecars/lead_panel/`）**：与 MCP App 复用同一份零外部运行时依赖的单文件前端（`app/inbox.html` 双运行时，约 160 KiB），并支持多窗口 Sidecar 共存。Sidecar 存活期间（经 PID 存活探测确认），`lead_mode_activate`、`lead_mode_status`、`lead_task_*` 与 `lead_decision_*` 返回 `openPanel`，在激活、派发任务或投决策的回复末尾附带与 `/swarm` 同款的一键胶囊 `[打开 Lead 看板](sidecar://antigravity-lead-mode/lead_panel/)`；未开启 Sidecar 时返回 `openPanel: null`，零死链并自动回退到 MCP App `lead_decision_list`。Sidecar 下还支持宿主主题同步、动态 Tab 标题（`setTabTitle`）、点击成员卡片直跳会话（`toggleConversation`）、点击决策参考链接或任务具体文件 `write_scope` 直接在侧边栏打开文件（`toggleAuxPane`），并内建零干扰的 **Swarm 统一观测**：
   - 常规 Lead 会话零干扰，不显示「蜂群」标签。
   - 当会话属于原生 `/swarm`（无论是协调者还是 worker 会话）时自动亮出**「蜂群」**标签；纯 `/swarm` 会话下自动默认聚焦该标签。
-  - 零额外代理耗 token，只读解析 `.system_generated/swarm/` 并提供三个子视图：**成员**（实时动作、模型、步数、未读、配额/执行报错提醒 + 点击 `toggleConversation` 直跳会话 + 快捷给协调者发消息）、**留言板**（`#seq` 点击跳转、`@mention` / `@#channel` / `@all` 高亮、频道与关键词/发送者筛选）、**关系图**（纯内联 SVG `@mention` 有向图 + 时间轴回放 + `@all` 展开开关）。
+  - 零额外代理耗 token，只读解析 `.system_generated/swarm/` 并提供三个子视图：**成员**（实时动作、模型、步数、未读、配额/执行报错提醒与卡死标记 `stuck` + 点击 `toggleConversation` 直跳会话 + 快捷给协调者发消息）、**留言板**（支持加载更早消息、`#seq` 点击跳转、`@mention` / `@#channel` / `@all` 高亮、频道与关键词/发送者筛选）、**关系图**（纯内联 SVG `@mention` 有向图 + 时间轴回放 + `@all` 展开开关）。
 - **工具与回合钩子（`hooks.json`）**：
   - **`PreToolUse` 防误写守卫**：会话激活期间，拦截 Lead 根会话直接修改业务代码与仓库文档，自动放行 `.scratch/` 控制面台账、`reports/` 团队汇总与会话 artifact 目录（子代理写入不受拦截）。
   - **`PreInvocation` 上下文提醒**：在已激活 Lead 会话的回合前注入精简状态提醒（Sidecar 存活时一并提示一键看板入口），稳住角色边界。
@@ -90,7 +90,7 @@ Antigravity 内置 `/swarm` 属于宿主自带的多代理运行时，提供共�
 | 写作用域冲突校验 | `lead_task_*` 强制检测相对路径 `write_scope` 重叠 | 靠 `brief` 口头划分，无机械校验 |
 | 上下文分叉与热切模型 | 默认 `invoke_subagent` 靠自包含 Prompt、`worklog` 与 `handoff` 交接（显式 `/swarm` 下可切换原生能力） | 原生 `fork` 继承任意成员历史、对 `waiting` 成员原地切模型并查实时配额、`tasks`/`n` 一键分片 |
 | 配额与模型策略 | 按角色四档路由（`flash` / `inherit` / `pro` / `flash_lite`），主动控成本 | 默认全员沿用协调者模型，另含可选常驻 `monitor` / `narrator` 代理 |
-| 观测界面与异步拍板 | 零额外代理耗 token 的 **Lead + Swarm 统一侧边看板**（Sidecar「Lead 看板」+ MCP App 自动回退）：支持对话内一键 `sidecar://` 胶囊入口（带 PID 存活探测）、宿主主题同步、共享任务板与单选/多选/自由文本异步拍板、点击卡片直跳子代理或蜂群成员会话（`toggleConversation`）；`/swarm` 会话下自动亮出「蜂群」标签，同屏观测成员动态（含快捷给协调者发消息）、留言板（`#seq` 跳转、`@mention` 高亮、频道与搜索筛选）及纯 SVG `@mention` 关系图时间轴回放 | 原生 Swarm UI（总览、留言板、UI 截图时间轴），无异步决策箱 |
+| 观测界面与异步拍板 | 零外部运行时依赖（单文件约 160 KiB）、支持多窗口共存、零额外代理耗 token 的 **Lead + Swarm 统一侧边看板**（Sidecar「Lead 看板」+ MCP App 自动回退）：支持对话内一键 `sidecar://` 胶囊入口（带 PID 存活探测）、宿主主题同步、动态 Tab 标题（`setTabTitle`）、共享任务板与单选/多选/自由文本异步拍板、点击参考链接或具体文件 `write_scope` 直开侧边栏文件（`toggleAuxPane`）、点击卡片直跳子代理或蜂群成员会话（`toggleConversation`）；`/swarm` 会话下自动亮出「蜂群」标签，同屏观测成员动态（含卡死标记 `stuck` 与快捷给协调者发消息）、留言板（加载更早消息、`#seq` 跳转、`@mention` 高亮、频道与搜索筛选）及纯 SVG `@mention` 关系图时间轴回放 | 原生 Swarm UI（总览、留言板、UI 截图时间轴），无异步决策箱 |
 | 范围、验收与止损护栏 | 主目标/支撑/枝节三级分流、`leftovers.md`、三级验收与三条阻塞白名单、独立验收与返工双封顶（≤2 次 / ≤2 轮）、连续 2 轮无增长止损 | 可选 `verifier` 与 `[checkpoint]` 增量集成，无硬预算与返工止损线 |
 | 资产沉淀与跨会话续跑 | `anchor.md` 宪章、`worklog` 工作日志与六块骨架 `team-digest` 结项报告 | 依赖持久化留言板 `#seq` 流水，无结构化结项汇总 |
 

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_SWARM_TAIL_LIMIT,
+  MAX_SWARM_TAIL_LIMIT,
   applyConversationInput,
   applyStructuredPayloadState,
   applySwarmPayloadState,
@@ -8,18 +10,24 @@ import {
   buildRefreshToolArgs,
   computeCircularGraphLayout,
   computeDataSignature,
+  computeDynamicTabTitle,
   computeSwarmReplayGraph,
   createInitialState,
   detectThemeFromColor,
   filterSwarmMessages,
   formatReceiptAnswer,
   formatShortConversationId,
+  formatTime,
   getDraftAnswer,
+  getNextSwarmTailLimit,
   getOrCreateDraft,
+  isTextEditingTarget,
   mapSidecarCssVariables,
+  parseFileUriForAuxPane,
   partitionDecisions,
   resetSessionScopedState,
   resolveEffectiveKind,
+  resolveReplayPosition,
   sortSubagentsForDisplay,
   sortTasksForDisplay,
 } from '../app/src/inbox-state.mjs';
@@ -970,8 +978,9 @@ test('inbox-state: applySwarmPayloadState handles found/unchanged, pure-swarm au
     showKilled: false,
     expandAllEdges: false,
     hideInactiveGraph: false,
-    replayIndex: null,
+    replaySeq: null,
     highlightedSeq: null,
+    tailLimit: DEFAULT_SWARM_TAIL_LIMIT,
   });
 
   // 1. found: false on empty state -> changed: false
@@ -1034,7 +1043,7 @@ test('inbox-state: applySwarmPayloadState handles found/unchanged, pure-swarm au
   const sigWithSwarm = computeDataSignature(s1);
   s1.swarmUi.channel = 'design';
   s1.swarmUi.senderFilter = 'fe';
-  s1.swarmUi.replayIndex = 1;
+  s1.swarmUi.replaySeq = 2;
   s1.swarmUi.highlightedSeq = 2;
   assert.equal(computeDataSignature(s1), sigWithSwarm);
 
@@ -1075,20 +1084,38 @@ test('inbox-state: applySwarmPayloadState handles found/unchanged, pure-swarm au
   applySwarmPayloadState(s1, { found: false });
   assert.equal(s1.activeTab, 'pending');
 
-  // 6. Lead already active (active === true) -> applySwarmPayloadState must NOT hijack activeTab
-  const leadActiveState = createInitialState();
-  applyStructuredPayloadState(leadActiveState, {
-    conversationId: 'conv-lead-and-swarm',
+  // 6a. Lead already active (active === true) with EMPTY decisions/tasks/subagents/steps -> auto-switches to 'swarm'
+  const leadEmptyState = createInitialState();
+  applyStructuredPayloadState(leadEmptyState, {
+    conversationId: 'conv-lead-empty-and-swarm',
     active: true,
     items: [],
     tasks: [],
     subagents: [],
     steps: [],
   });
-  assert.equal(leadActiveState.activeTab, 'pending');
-  applySwarmPayloadState(leadActiveState, fullPayload);
-  assert.equal(leadActiveState.activeTab, 'pending', 'active Lead session must not have tab hijacked');
-  assert.equal(leadActiveState.swarm?.found, true);
+  assert.equal(leadEmptyState.activeTab, 'pending');
+  applySwarmPayloadState(leadEmptyState, fullPayload);
+  assert.equal(
+    leadEmptyState.activeTab,
+    'swarm',
+    'active Lead session with no decisions/tasks/subagents/steps must auto-focus swarm tab',
+  );
+  assert.equal(leadEmptyState.swarm?.found, true);
+
+  // 6b. Lead active WITH tasks or pending decisions -> applySwarmPayloadState must NOT hijack activeTab
+  const leadBusyState = createInitialState();
+  applyStructuredPayloadState(leadBusyState, {
+    conversationId: 'conv-lead-busy-and-swarm',
+    active: true,
+    items: [],
+    tasks: [{ id: 'task-1', status: 'in_progress', subject: 'Core task' }],
+    subagents: [],
+    steps: [],
+  });
+  assert.equal(leadBusyState.activeTab, 'tasks');
+  applySwarmPayloadState(leadBusyState, fullPayload);
+  assert.equal(leadBusyState.activeTab, 'tasks', 'Lead session with active tasks must not have tab hijacked');
 
   // 7. userSelectedTab === true prevents auto-switching even in pure /swarm
   const manualTabState = createInitialState();
@@ -1097,22 +1124,24 @@ test('inbox-state: applySwarmPayloadState handles found/unchanged, pure-swarm au
   applySwarmPayloadState(manualTabState, fullPayload);
   assert.equal(manualTabState.activeTab, 'resolved');
 
-  // 8. Session switch via applyConversationInput resets swarm, swarmEtag, and session-scoped swarmUi
+  // 8. Session switch via applyConversationInput resets swarm, swarmEtag, and session-scoped swarmUi (including tailLimit)
   const switchState = createInitialState();
   applyConversationInput(switchState, 'conv-sw-a');
   applySwarmPayloadState(switchState, fullPayload);
   switchState.swarmUi.channel = 'design';
   switchState.swarmUi.senderFilter = 'fe';
-  switchState.swarmUi.replayIndex = 1;
+  switchState.swarmUi.replaySeq = 2;
   switchState.swarmUi.highlightedSeq = 2;
+  switchState.swarmUi.tailLimit = 500;
   switchState.swarmUi.showKilled = true; // display pref preserved
   applyConversationInput(switchState, 'conv-sw-b');
   assert.equal(switchState.swarm, null);
   assert.equal(switchState.swarmEtag, null);
   assert.equal(switchState.swarmUi.channel, 'all');
   assert.equal(switchState.swarmUi.senderFilter, null);
-  assert.equal(switchState.swarmUi.replayIndex, null);
+  assert.equal(switchState.swarmUi.replaySeq, null);
   assert.equal(switchState.swarmUi.highlightedSeq, null);
+  assert.equal(switchState.swarmUi.tailLimit, DEFAULT_SWARM_TAIL_LIMIT);
   assert.equal(switchState.swarmUi.showKilled, true);
 });
 
@@ -1371,4 +1400,347 @@ test('inbox-state: computeCircularGraphLayout produces finite in-bounds coordina
   const centerCoord = star.find((n) => n.name === 'coordinator');
   assert.equal(centerCoord.x, W / 2);
   assert.equal(centerCoord.y, H / 2);
+});
+
+test('inbox-state: formatTime handles epoch ms, ISO strings, and space-separated datetimes (Safari-safe)', () => {
+  const refNow = new Date(2026, 11, 20, 15, 0, 0); // local 2026-12-20 15:00:00
+
+  // Space-separated same day -> HH:MM
+  assert.equal(formatTime('2026-12-20 09:05:12', refNow), '09:05');
+  assert.equal(formatTime('2026-12-20 09:05:12.456', refNow), '09:05');
+
+  // Space-separated different day -> MM-DD HH:MM
+  assert.equal(formatTime('2026-12-19 23:45:00', refNow), '12-19 23:45');
+
+  // Epoch milliseconds (same day vs different day)
+  const sameDayMs = new Date(2026, 11, 20, 8, 30, 0).getTime();
+  const prevDayMs = new Date(2026, 11, 18, 14, 7, 0).getTime();
+  assert.equal(formatTime(sameDayMs, refNow), '08:30');
+  assert.equal(formatTime(prevDayMs, refNow), '12-18 14:07');
+
+  // Standard ISO string (local without Z)
+  assert.equal(formatTime('2026-12-20T11:22:33', refNow), '11:22');
+  // Space-separated with UTC suffix parses cleanly
+  const utcFormatted = formatTime('2026-12-20 06:00:00 UTC', refNow);
+  assert.match(utcFormatted, /^(\d{2}-\d{2} )?\d{2}:\d{2}$/);
+
+  // Invalid inputs return empty string
+  assert.equal(formatTime(null, refNow), '');
+  assert.equal(formatTime(undefined, refNow), '');
+  assert.equal(formatTime('', refNow), '');
+  assert.equal(formatTime(0, refNow), '');
+  assert.equal(formatTime(Number.NaN, refNow), '');
+  assert.equal(formatTime('not-a-date', refNow), '');
+});
+
+test('inbox-state: replay anchored by replaySeq stays locked when sliding window shifts left and clamps safely on eviction', () => {
+  const window1 = [
+    { seq: 10, agent: 'coordinator', channel: 'main', text: 'm10', isControl: false },
+    { seq: 11, agent: 'fe', channel: 'main', text: 'm11', isControl: false },
+    { seq: 12, agent: 'be', channel: 'main', text: 'm12', isControl: false },
+  ];
+
+  // Live mode when replaySeq is null
+  assert.deepEqual(resolveReplayPosition(window1, null), {
+    isReplaying: false,
+    index: 2,
+    seq: null,
+    message: null,
+  });
+
+  // Anchored on seq 11 (index 1 in window1)
+  const pos1 = resolveReplayPosition(window1, 11);
+  assert.equal(pos1.isReplaying, true);
+  assert.equal(pos1.index, 1);
+  assert.equal(pos1.seq, 11);
+
+  // Window shifts left by 1 when new post seq 13 arrives (seq 10 dropped)
+  const state = createInitialState();
+  applySwarmPayloadState(state, {
+    found: true,
+    etag: 'e1',
+    messages: window1,
+    members: [],
+    channels: [{ name: 'main' }],
+  });
+  state.swarmUi.replaySeq = 11;
+
+  const window2 = [
+    { seq: 11, agent: 'fe', channel: 'main', text: 'm11', isControl: false },
+    { seq: 12, agent: 'be', channel: 'main', text: 'm12', isControl: false },
+    { seq: 13, agent: 'qa', channel: 'main', text: 'm13', isControl: false },
+  ];
+  applySwarmPayloadState(state, {
+    found: true,
+    etag: 'e2',
+    messages: window2,
+    members: [],
+    channels: [{ name: 'main' }],
+  });
+  // Must stay pinned to seq 11 (now at index 0) instead of jumping to seq 12!
+  assert.equal(state.swarmUi.replaySeq, 11);
+  const pos2 = resolveReplayPosition(window2, state.swarmUi.replaySeq);
+  assert.equal(pos2.index, 0);
+  assert.equal(pos2.seq, 11);
+
+  // Window shifts further so seq 11 is evicted -> clamps cleanly to earliest remaining seq (12)
+  const window3 = [
+    { seq: 12, agent: 'be', channel: 'main', text: 'm12', isControl: false },
+    { seq: 13, agent: 'qa', channel: 'main', text: 'm13', isControl: false },
+    { seq: 14, agent: 'coordinator', channel: 'main', text: 'm14', isControl: false },
+  ];
+  applySwarmPayloadState(state, {
+    found: true,
+    etag: 'e3',
+    messages: window3,
+    members: [],
+    channels: [{ name: 'main' }],
+  });
+  assert.equal(state.swarmUi.replaySeq, 12);
+  assert.equal(resolveReplayPosition(window3, 999).seq, 14);
+});
+
+test('inbox-state: computeSwarmReplayGraph reuses backend snapshotEdges in live mode and falls back to messages in replay mode', () => {
+  const members = [
+    { name: 'coordinator', role: 'coordinator', status: 'waiting', posts: 5, isRoleWorker: false },
+    { name: 'fe', role: 'worker', status: 'working', posts: 4, isRoleWorker: false },
+    { name: 'legacy', role: 'worker', status: 'killed', posts: 2, isRoleWorker: false },
+    { name: 'silent-killed', role: 'worker', status: 'killed', posts: 0, isRoleWorker: false },
+  ];
+
+  // Tail window only has recent seq 201 (early seq 1..50 truncated!)
+  const truncatedMessages = [
+    { seq: 201, agent: 'fe', mentions: ['coordinator'], all: false, isControl: false, text: '@coordinator 更新' },
+  ];
+
+  // Backend full snapshot.edges retains early coordinator->legacy and coordinator->fe (@all) edges
+  const snapshotEdges = [
+    { from: 'coordinator', to: 'legacy', count: 3, direct: 3, viaAll: 0 },
+    { from: 'coordinator', to: 'fe', count: 2, direct: 0, viaAll: 2 },
+    { from: 'fe', to: 'coordinator', count: 4, direct: 4, viaAll: 0 },
+  ];
+
+  // 1. Live mode, expandAll = false, hideInactive = true -> keeps early direct edge coordinator->legacy, hides @all-only coordinator->fe and silent-killed
+  const liveCollapsed = computeSwarmReplayGraph(members, truncatedMessages, {
+    maxSeq: null,
+    expandAll: false,
+    hideInactive: true,
+    snapshotEdges,
+  });
+  assert.equal(liveCollapsed.nodes.some((n) => n.name === 'legacy'), true);
+  assert.equal(liveCollapsed.nodes.some((n) => n.name === 'silent-killed'), false);
+  assert.deepEqual(
+    liveCollapsed.edges.map((e) => `${e.from}->${e.to}:${e.count}`).sort(),
+    ['coordinator->legacy:3', 'fe->coordinator:4'],
+  );
+  // coordinator preserves allPosts >= viaAll (2) so @all×2 badge still renders
+  assert.equal(liveCollapsed.nodes.find((n) => n.name === 'coordinator')?.allPosts, 2);
+
+  // 2. Live mode, expandAll = true -> exposes @all-only edge coordinator->fe
+  const liveExpanded = computeSwarmReplayGraph(members, truncatedMessages, {
+    maxSeq: null,
+    expandAll: true,
+    hideInactive: true,
+    snapshotEdges,
+  });
+  const allOnlyEdge = liveExpanded.edges.find((e) => e.from === 'coordinator' && e.to === 'fe');
+  assert.ok(allOnlyEdge);
+  assert.equal(allOnlyEdge.isAllOnly, true);
+  assert.equal(allOnlyEdge.viaAll, 2);
+  assert.equal(allOnlyEdge.count, 2);
+
+  // 3. Replay mode (maxSeq = 201) ignores snapshotEdges and computes strictly from messages
+  const replay = computeSwarmReplayGraph(members, truncatedMessages, {
+    maxSeq: 201,
+    expandAll: true,
+    hideInactive: true,
+    snapshotEdges,
+  });
+  assert.deepEqual(
+    replay.edges.map((e) => `${e.from}->${e.to}:${e.count}`),
+    ['fe->coordinator:1'],
+  );
+});
+
+test('inbox-state: computeDynamicTabTitle follows priority rules and returns null for default state', () => {
+  // 1. Pending decisions take highest priority
+  const sPending = createInitialState();
+  sPending.active = true;
+  sPending.items = [
+    { id: 'dec-1', status: 'pending' },
+    { id: 'dec-2', status: 'pending' },
+    { id: 'dec-3', status: 'answered' },
+  ];
+  sPending.swarm = { found: true, counts: { working: 3, active: 4 } };
+  assert.equal(computeDynamicTabTitle(sPending), 'Lead · 2 待拍板');
+
+  // 2. Swarm working (even while viewing another tab)
+  const sSwarmWorking = createInitialState();
+  sSwarmWorking.active = true;
+  sSwarmWorking.activeTab = 'tasks';
+  sSwarmWorking.swarm = { found: true, counts: { working: 2, active: 5 } };
+  assert.equal(computeDynamicTabTitle(sSwarmWorking), '蜂群 · 2 运行中');
+
+  // 3. Swarm tab active with 0 working -> shows member count
+  const sSwarmIdle = createInitialState();
+  sSwarmIdle.activeTab = 'swarm';
+  sSwarmIdle.swarm = { found: true, counts: { working: 0, active: 3 } };
+  assert.equal(computeDynamicTabTitle(sSwarmIdle), '蜂群 · 3 人');
+
+  // 4. Active Lead with running tasks & subagents (no swarm working / not on swarm tab)
+  const sLeadRunning = createInitialState();
+  sLeadRunning.active = true;
+  sLeadRunning.activeTab = 'tasks';
+  sLeadRunning.tasks = [
+    { id: 't1', status: 'in_progress' },
+    { id: 't2', status: 'completed' },
+  ];
+  sLeadRunning.subagents = [
+    { conversationId: 'sub-1', status: 'running' },
+    { conversationId: 'sub-2', status: 'reported' },
+  ];
+  assert.equal(computeDynamicTabTitle(sLeadRunning), 'Lead · 2 运行中');
+
+  // 5. Idle / inactive -> null restores default "Lead 看板"
+  const sIdle = createInitialState();
+  sIdle.active = true;
+  sIdle.tasks = [{ id: 't1', status: 'completed' }];
+  assert.equal(computeDynamicTabTitle(sIdle), null);
+  assert.equal(computeDynamicTabTitle(null), null);
+});
+
+test('inbox-state: parseFileUriForAuxPane resolves absolute/relative files, strips line anchors, and rejects dirs/globs/URLs', () => {
+  const cwd = '/Users/dev/project';
+
+  // Absolute POSIX + line suffixes + spaces/Unicode
+  assert.equal(
+    parseFileUriForAuxPane('/Users/dev/project/app/src/inbox.js'),
+    'file:///Users/dev/project/app/src/inbox.js',
+  );
+  assert.equal(
+    parseFileUriForAuxPane('/Users/dev/project/app/src/inbox.js#L10-L20'),
+    'file:///Users/dev/project/app/src/inbox.js',
+  );
+  assert.equal(
+    parseFileUriForAuxPane('/Users/dev/project/app/src/inbox.js:42'),
+    'file:///Users/dev/project/app/src/inbox.js',
+  );
+  assert.equal(
+    parseFileUriForAuxPane('/Users/dev/project/app/src/inbox.js:42:8'),
+    'file:///Users/dev/project/app/src/inbox.js',
+  );
+  assert.equal(
+    parseFileUriForAuxPane('/Users/dev/my folder/设计.md#L5'),
+    'file:///Users/dev/my%20folder/%E8%AE%BE%E8%AE%A1.md',
+  );
+
+  // Relative paths with cwd
+  assert.equal(
+    parseFileUriForAuxPane('app/src/inbox.js', cwd),
+    'file:///Users/dev/project/app/src/inbox.js',
+  );
+  assert.equal(
+    parseFileUriForAuxPane('./docs/spec.md#L1-L9', `${cwd}/`),
+    'file:///Users/dev/project/docs/spec.md',
+  );
+  assert.equal(
+    parseFileUriForAuxPane('Makefile', cwd),
+    'file:///Users/dev/project/Makefile',
+  );
+  // Relative path without cwd -> null
+  assert.equal(parseFileUriForAuxPane('app/src/inbox.js', null), null);
+
+  // Windows path & existing file:// URI
+  assert.equal(
+    parseFileUriForAuxPane('C:\\repo\\src\\index.ts:18'),
+    'file:///C:/repo/src/index.ts',
+  );
+  assert.equal(
+    parseFileUriForAuxPane('file:///Users/dev/my%20repo/a.mjs#L12'),
+    'file:///Users/dev/my%20repo/a.mjs',
+  );
+
+  // Reject directories, globs, URLs, and plain prose
+  assert.equal(parseFileUriForAuxPane('src/', cwd), null);
+  assert.equal(parseFileUriForAuxPane('/Users/dev/project/src/', cwd), null);
+  assert.equal(parseFileUriForAuxPane('app/src/*.mjs', cwd), null);
+  assert.equal(parseFileUriForAuxPane('app/**/*.js', cwd), null);
+  assert.equal(parseFileUriForAuxPane('https://example.com/docs#L1', cwd), null);
+  assert.equal(parseFileUriForAuxPane('http://localhost:3000/app', cwd), null);
+  assert.equal(parseFileUriForAuxPane('见设计评审文档', cwd), null);
+  assert.equal(parseFileUriForAuxPane('.', cwd), null);
+  assert.equal(parseFileUriForAuxPane('..', cwd), null);
+  assert.equal(parseFileUriForAuxPane('', cwd), null);
+});
+
+test('inbox-state: isTextEditingTarget returns true only for text inputs/textarea/contentEditable and false for checkbox/radio/range/select', () => {
+  // True cases
+  assert.equal(isTextEditingTarget({ tagName: 'TEXTAREA' }), true);
+  assert.equal(isTextEditingTarget({ tagName: 'DIV', isContentEditable: true }), true);
+  assert.equal(isTextEditingTarget({ tagName: 'INPUT', type: 'text' }), true);
+  assert.equal(isTextEditingTarget({ tagName: 'INPUT', type: 'search' }), true);
+  assert.equal(isTextEditingTarget({ tagName: 'INPUT', type: 'email' }), true);
+  assert.equal(isTextEditingTarget({ tagName: 'INPUT' }), true);
+
+  // False cases (must NOT freeze 5-second auto-refresh!)
+  assert.equal(isTextEditingTarget({ tagName: 'INPUT', type: 'checkbox' }), false);
+  assert.equal(isTextEditingTarget({ tagName: 'INPUT', type: 'radio' }), false);
+  assert.equal(isTextEditingTarget({ tagName: 'INPUT', type: 'range' }), false);
+  assert.equal(isTextEditingTarget({ tagName: 'INPUT', type: 'button' }), false);
+  assert.equal(isTextEditingTarget({ tagName: 'INPUT', type: 'submit' }), false);
+  assert.equal(isTextEditingTarget({ tagName: 'INPUT', type: 'reset' }), false);
+  assert.equal(isTextEditingTarget({ tagName: 'INPUT', type: 'color' }), false);
+  assert.equal(isTextEditingTarget({ tagName: 'INPUT', type: 'file' }), false);
+  assert.equal(isTextEditingTarget({ tagName: 'SELECT' }), false);
+  assert.equal(isTextEditingTarget({ tagName: 'BUTTON' }), false);
+  assert.equal(isTextEditingTarget({ tagName: 'BODY' }), false);
+  assert.equal(isTextEditingTarget(null), false);
+});
+
+test('inbox-state: getNextSwarmTailLimit steps 160->320->500->1000, filterSwarmMessages supports worker-* groups, and expandedTaskIds/cwd sync cleanly', () => {
+  assert.equal(getNextSwarmTailLimit(160), 320);
+  assert.equal(getNextSwarmTailLimit(320), 500);
+  assert.equal(getNextSwarmTailLimit(500), 1000);
+  assert.equal(getNextSwarmTailLimit(1000), MAX_SWARM_TAIL_LIMIT);
+  assert.equal(getNextSwarmTailLimit(160, 420), 500);
+  assert.equal(getNextSwarmTailLimit(160, 800), 1000);
+
+  // Numbered group prefix filter (e.g. clicking @worker highlights worker-1, worker-2)
+  const msgs = [
+    { seq: 1, agent: 'worker-1', text: 'part 1', isControl: false },
+    { seq: 2, agent: 'worker-2', text: 'part 2', isControl: false },
+    { seq: 3, agent: 'worker-extra', text: 'not numbered', isControl: false },
+    { seq: 4, agent: 'coordinator', text: 'done', isControl: false },
+  ];
+  assert.deepEqual(
+    filterSwarmMessages(msgs, { sender: 'worker-*' }).map((m) => m.seq),
+    [1, 2],
+  );
+
+  // expandedTaskIds & cwd lifecycle
+  const st = createInitialState();
+  applyStructuredPayloadState(st, {
+    conversationId: 'conv-exp-1',
+    cwd: '  /Users/dev/repo  ',
+    tasks: [
+      { id: 'task-1', subject: 'A', status: 'in_progress' },
+      { id: 'task-2', subject: 'B', status: 'pending' },
+    ],
+  });
+  assert.equal(st.cwd, '/Users/dev/repo');
+  st.expandedTaskIds.add('task-1');
+  st.expandedTaskIds.add('task-2');
+
+  // Same-session refresh preserves live expandedTaskIds and prunes removed tasks
+  applyStructuredPayloadState(st, {
+    conversationId: 'conv-exp-1',
+    tasks: [{ id: 'task-1', subject: 'A', status: 'in_progress' }],
+  });
+  assert.equal(st.expandedTaskIds.has('task-1'), true);
+  assert.equal(st.expandedTaskIds.has('task-2'), false);
+
+  // Session switch clears expandedTaskIds & cwd
+  applyConversationInput(st, 'conv-exp-2');
+  assert.equal(st.expandedTaskIds.size, 0);
+  assert.equal(st.cwd, null);
 });

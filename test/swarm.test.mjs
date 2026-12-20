@@ -8,13 +8,17 @@ import {
   MAX_OVERVIEW_JSON_BYTES,
   MAX_SWARM_TAIL,
   MIN_SWARM_TAIL,
+  STEP_ERROR_SETTLE_MS,
+  STUCK_WINDOW_MS,
   TRANSCRIPT_TAIL_BYTES,
   clampTail,
   clearSwarmLocatorCache,
+  getSwarmCacheStats,
   getSwarmSnapshot,
   inspectMemberTranscript,
   isSafeConversationId,
   locateSwarmForConversation,
+  parseBoardTimeMs,
   parseMessageMentions,
 } from '../lib/swarm.mjs';
 
@@ -468,7 +472,7 @@ test('swarm board, channels, edges, plan/view overview, and narrator fallback vi
     assert.equal(memberByName.get('parser').posts, 1);
     assert.equal(memberByName.get('parser').lastPostSeq, 5);
     assert.equal(memberByName.get('parser').lastPostTime, '2026-12-16T10:03:00Z');
-    assert.equal(memberByName.get('parser').unread, 3); // head 9 - last_read_seq 6
+    assert.equal(memberByName.get('parser').unread, 2); // seq 7 (main) + seq 9 (backend); seq 8 is control and excluded
     assert.equal(memberByName.get('parser').taskHint, '实现 lib/swarm.mjs');
     assert.equal(memberByName.get('retired').status, 'killed');
     assert.equal(memberByName.get('retired').unread, 0); // killed members always 0 unread
@@ -477,10 +481,11 @@ test('swarm board, channels, edges, plan/view overview, and narrator fallback vi
     assert.equal(memberByName.get('monitor').role, 'monitor');
     assert.equal(memberByName.get('monitor').isRoleWorker, true);
 
-    // counts excludes narrator-1 and monitor (5 task members: coordinator, parser, worker-1, worker-2, retired)
+    // counts excludes narrator-1 and monitor (5 task members):
+    // coordinator & parser have wake_mode set -> waiting; worker-1 & worker-2 have no transcript & no wake_mode -> working; retired -> killed
     assert.deepEqual(snapPlanOnly.counts, {
-      working: 0,
-      waiting: 4,
+      working: 2,
+      waiting: 2,
       killed: 1,
       total: 5,
       active: 4,
@@ -626,7 +631,7 @@ test('swarm transcript inspection: steps, working/waiting/killed status, activit
       { mtimeMs: nowMs - 30_000 },
     );
 
-    // d-stale: active tool_calls but mtime > 15 min ago -> waiting (timed out)
+    // d-stale: active tool_calls and mtime > 10 min ago -> stays working with stuck: true
     writeMemberTranscript(
       appDataDir,
       wStaleId,
@@ -693,7 +698,7 @@ test('swarm transcript inspection: steps, working/waiting/killed status, activit
       { mtimeMs: nowMs - 2_000 },
     );
 
-    // h-error: ends with failed tool step (non-quota error)
+    // h-error: ends with failed tool step settled > 60s ago (non-quota error)
     writeMemberTranscript(
       appDataDir,
       wToolErrId,
@@ -711,7 +716,7 @@ test('swarm transcript inspection: steps, working/waiting/killed status, activit
           error: 'ENOENT: no such file or directory',
         },
       ],
-      { mtimeMs: nowMs - 2_000 },
+      { mtimeMs: nowMs - STEP_ERROR_SETTLE_MS - 5_000 },
     );
 
     // i-big-log: transcript > 128 KiB to verify bounded tail read + max(step_index)+1
@@ -747,10 +752,12 @@ test('swarm transcript inspection: steps, working/waiting/killed status, activit
 
     assert.equal(byName.get('c-wakeup').status, 'working');
 
-    assert.equal(byName.get('d-stale').status, 'waiting');
+    assert.equal(byName.get('d-stale').status, 'working');
+    assert.equal(byName.get('d-stale').stuck, true);
     assert.equal(byName.get('d-stale').activity, '读取留言板');
 
     assert.equal(byName.get('e-wait-reply').status, 'waiting');
+    assert.equal(byName.get('e-wait-reply').stuck, false);
     assert.equal(byName.get('e-wait-reply').steps, 1); // no step_index -> valid record count
     assert.ok(byName.get('e-wait-reply').activity.startsWith('第一行思考摘要：'));
     assert.equal(byName.get('e-wait-reply').activity.length, 120);
@@ -773,10 +780,12 @@ test('swarm transcript inspection: steps, working/waiting/killed status, activit
     });
 
     assert.equal(byName.get('i-big-log').status, 'working');
+    assert.equal(byName.get('i-big-log').stuck, false);
     assert.equal(byName.get('i-big-log').steps, 91);
     assert.equal(byName.get('i-big-log').activity, '发送留言板消息');
 
     assert.equal(byName.get('z-killed').status, 'killed');
+    assert.equal(byName.get('z-killed').stuck, false);
     assert.equal(byName.get('z-killed').steps, 0);
 
     // Verify member sort order: working (coordinator first, then alpha) -> waiting (alpha) -> killed
@@ -786,8 +795,8 @@ test('swarm transcript inspection: steps, working/waiting/killed status, activit
       'a-working-tool',
       'b-working-bg',
       'c-wakeup',
-      'i-big-log',
       'd-stale',
+      'i-big-log',
       'e-wait-reply',
       'f-wait-swarm',
       'g-quota',
@@ -796,8 +805,8 @@ test('swarm transcript inspection: steps, working/waiting/killed status, activit
     ]);
 
     assert.deepEqual(snap.counts, {
-      working: 5,
-      waiting: 5,
+      working: 6,
+      waiting: 4,
       killed: 1,
       total: 11,
       active: 10,
@@ -809,6 +818,7 @@ test('swarm transcript inspection: steps, working/waiting/killed status, activit
       activity: null,
       failure: null,
       status: 'waiting',
+      stuck: false,
       model: null,
     });
   });
@@ -816,10 +826,12 @@ test('swarm transcript inspection: steps, working/waiting/killed status, activit
 
 test('swarm tail truncation, role-only swarm counts safety, and ETag hit/invalidation', () => {
   withTempAppData((appDataDir) => {
+    assert.equal(MAX_SWARM_TAIL, 1000);
     assert.equal(clampTail(undefined), DEFAULT_SWARM_TAIL);
     assert.equal(clampTail('not-a-num'), DEFAULT_SWARM_TAIL);
     assert.equal(clampTail('0'), MIN_SWARM_TAIL);
     assert.equal(clampTail('-9'), MIN_SWARM_TAIL);
+    assert.equal(clampTail('800'), 800);
     assert.equal(clampTail('9999'), MAX_SWARM_TAIL);
     assert.equal(clampTail('25'), 25);
 
@@ -921,5 +933,362 @@ test('swarm tail truncation, role-only swarm counts safety, and ETag hit/invalid
     const roleOnlySnap = getSwarmSnapshot(roleOnlyId, { appDataDir, bypassCache: true });
     assert.equal(roleOnlySnap.found, true);
     assert.deepEqual(roleOnlySnap.counts, { working: 0, waiting: 0, killed: 0, total: 0, active: 0 });
+  });
+});
+
+test('swarm timestamps: parseBoardTimeMs handles ISO, space-separated YYYY-MM-DD HH:MM:SS, epoch ms, and populates msg.timeMs', () => {
+  assert.equal(parseBoardTimeMs('2026-12-16T10:00:00Z'), Date.parse('2026-12-16T10:00:00Z'));
+  assert.equal(parseBoardTimeMs('2026-12-16 10:00:00'), Date.parse('2026-12-16T10:00:00'));
+  assert.equal(parseBoardTimeMs('2026-12-16 10:00:00.250Z'), Date.parse('2026-12-16T10:00:00.250Z'));
+  assert.equal(parseBoardTimeMs(1700000000123), 1700000000123);
+  assert.equal(parseBoardTimeMs('1700000000123'), 1700000000123);
+  assert.equal(parseBoardTimeMs('not-a-date'), null);
+  assert.equal(parseBoardTimeMs(''), null);
+  assert.equal(parseBoardTimeMs(null), null);
+
+  withTempAppData((appDataDir) => {
+    const coordId = 'coord-time-fmt';
+    createSwarmFixture(appDataDir, coordId, {
+      members: { coordinator: { conversation_id: coordId, role: 'coordinator' } },
+      board: [
+        { seq: 1, agent: 'coordinator', text: 'space time', time: '2026-12-16 09:30:15' },
+        { seq: 2, agent: 'coordinator', text: 'epoch time', time: 1700000000000 },
+        { seq: 3, agent: 'coordinator', text: 'missing time' },
+      ],
+    });
+    const snap = getSwarmSnapshot(coordId, { appDataDir, bypassCache: true });
+    assert.equal(snap.messages[0].time, '2026-12-16 09:30:15');
+    assert.equal(snap.messages[0].timeMs, Date.parse('2026-12-16T09:30:15'));
+    assert.equal(snap.messages[1].time, new Date(1700000000000).toISOString());
+    assert.equal(snap.messages[1].timeMs, 1700000000000);
+    assert.equal(snap.messages[2].time, null);
+    assert.equal(snap.messages[2].timeMs, null);
+  });
+});
+
+test('swarm state machine: 60s tool-error settle window, 10m stuck flag, ETag time-bucket invalidation, and wake_mode fallback', () => {
+  withTempAppData((appDataDir) => {
+    const t0 = 1_750_000_000_000;
+    const coordId = 'coord-settle-stuck';
+    const errWorkerId = 'worker-transient-err';
+    const fatalWorkerId = 'worker-fatal-err';
+    const slowWorkerId = 'worker-long-run';
+
+    createSwarmFixture(appDataDir, coordId, {
+      members: {
+        coordinator: { conversation_id: coordId, role: 'coordinator', wake_mode: 'mentions' },
+        'err-tool': { conversation_id: errWorkerId, role: 'worker' },
+        'err-fatal': { conversation_id: fatalWorkerId, role: 'worker' },
+        'slow-run': { conversation_id: slowWorkerId, role: 'worker' },
+        'no-tr-new': { conversation_id: 'no-tr-1', role: 'worker' },
+        'no-tr-none': { conversation_id: 'no-tr-2', role: 'worker', wake_mode: 'none' },
+        'no-tr-parked': { conversation_id: 'no-tr-3', role: 'worker', wake_mode: 'anything' },
+      },
+    });
+
+    // Tool step failed at t0
+    writeMemberTranscript(
+      appDataDir,
+      errWorkerId,
+      [
+        { step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: {} }] },
+        { step_index: 1, type: 'GENERIC', status: 'FAILED', error: 'exit code 1: grep found no matches' },
+      ],
+      { mtimeMs: t0 },
+    );
+
+    // ERROR_MESSAGE at t0 -> MUST report immediately even at t0 + 2s
+    writeMemberTranscript(
+      appDataDir,
+      fatalWorkerId,
+      [
+        { step_index: 0, type: 'ERROR_MESSAGE', status: 'ERROR', content: 'Model backend error' },
+      ],
+      { mtimeMs: t0 },
+    );
+
+    // Working tool at t0 -> stays working, becomes stuck after 10m
+    writeMemberTranscript(
+      appDataDir,
+      slowWorkerId,
+      [
+        { step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: {} }] },
+      ],
+      { mtimeMs: t0 },
+    );
+
+    // 1. At t0 + 10s (fresh bucket): tool error is transient (working, failure=null); ERROR_MESSAGE is immediate (waiting, failure!=null)
+    const snapFresh = getSwarmSnapshot(coordId, { appDataDir, nowMs: t0 + 10_000, bypassCache: true });
+    const freshByName = new Map(snapFresh.members.map((m) => [m.name, m]));
+    assert.equal(freshByName.get('err-tool').status, 'working');
+    assert.equal(freshByName.get('err-tool').failure, null);
+    assert.equal(freshByName.get('err-tool').stuck, false);
+    assert.equal(freshByName.get('err-fatal').status, 'waiting');
+    assert.equal(freshByName.get('err-fatal').failure?.kind, 'error');
+    assert.equal(freshByName.get('slow-run').status, 'working');
+    assert.equal(freshByName.get('slow-run').stuck, false);
+
+    // Missing transcript wake_mode fallback
+    assert.equal(freshByName.get('coordinator').status, 'waiting');
+    assert.equal(freshByName.get('no-tr-new').status, 'working');
+    assert.equal(freshByName.get('no-tr-none').status, 'working');
+    assert.equal(freshByName.get('no-tr-parked').status, 'waiting');
+
+    // Still inside fresh bucket (t0 + 20s) -> ETag matches (unchanged: true)
+    const sameBucketHit = getSwarmSnapshot(coordId, {
+      appDataDir,
+      nowMs: t0 + 20_000,
+      etag: snapFresh.etag,
+    });
+    assert.equal(sameBucketHit.unchanged, true);
+
+    // 2. At t0 + 65s (settled bucket > STEP_ERROR_SETTLE_MS): ETag MUST invalidate and tool error settles
+    const snapSettled = getSwarmSnapshot(coordId, {
+      appDataDir,
+      nowMs: t0 + STEP_ERROR_SETTLE_MS + 5_000,
+      etag: snapFresh.etag,
+    });
+    assert.equal(snapSettled.unchanged, false);
+    assert.notEqual(snapSettled.etag, snapFresh.etag);
+    const settledByName = new Map(snapSettled.members.map((m) => [m.name, m]));
+    assert.equal(settledByName.get('err-tool').status, 'waiting');
+    assert.deepEqual(settledByName.get('err-tool').failure, {
+      kind: 'error',
+      detail: 'exit code 1: grep found no matches',
+    });
+    assert.equal(settledByName.get('slow-run').status, 'working');
+    assert.equal(settledByName.get('slow-run').stuck, false);
+
+    // 3. At t0 + 10m + 5s (stuck bucket > STUCK_WINDOW_MS): ETag MUST invalidate and slow-run becomes stuck: true
+    const snapStuck = getSwarmSnapshot(coordId, {
+      appDataDir,
+      nowMs: t0 + STUCK_WINDOW_MS + 5_000,
+      etag: snapSettled.etag,
+    });
+    assert.equal(snapStuck.unchanged, false);
+    assert.notEqual(snapStuck.etag, snapSettled.etag);
+    const stuckByName = new Map(snapStuck.members.map((m) => [m.name, m]));
+    assert.equal(stuckByName.get('slow-run').status, 'working');
+    assert.equal(stuckByName.get('slow-run').stuck, true);
+    assert.equal(stuckByName.get('err-tool').stuck, false);
+  });
+});
+
+test('swarm activity extraction: turn boundaries stop backtrack on USER_INPUT / DONE swarm_wait, file tools include basename, thinking picks last bold heading', () => {
+  withTempAppData((appDataDir) => {
+    const nowMs = Date.now();
+    const coordId = 'coord-act-enhance';
+    createSwarmFixture(appDataDir, coordId, {
+      members: {
+        coordinator: { conversation_id: coordId, role: 'coordinator' },
+        'w-read': { conversation_id: 'tr-read', role: 'worker' },
+        'w-edit': { conversation_id: 'tr-edit', role: 'worker' },
+        'w-write': { conversation_id: 'tr-write', role: 'worker' },
+        'w-replace-win': { conversation_id: 'tr-replace-win', role: 'worker' },
+        'w-think-bold': { conversation_id: 'tr-think-bold', role: 'worker' },
+        'w-boundary-user': { conversation_id: 'tr-boundary-user', role: 'worker' },
+        'w-boundary-wait': { conversation_id: 'tr-boundary-wait', role: 'worker' },
+        'w-boundary-pos': { conversation_id: 'tr-boundary-pos', role: 'worker' },
+      },
+    });
+
+    writeMemberTranscript(appDataDir, 'tr-read', [
+      { type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'read_file', args: { Path: '"/repo/app/inbox.js"' } }] },
+    ], { mtimeMs: nowMs - 1_000 });
+
+    writeMemberTranscript(appDataDir, 'tr-edit', [
+      { type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'edit_file', args: { Path: '"/repo/lib/swarm.mjs"' } }] },
+    ], { mtimeMs: nowMs - 1_000 });
+
+    writeMemberTranscript(appDataDir, 'tr-write', [
+      { type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'write_file', args: { Path: '"/repo/lib/state.mjs"' } }] },
+    ], { mtimeMs: nowMs - 1_000 });
+
+    writeMemberTranscript(appDataDir, 'tr-replace-win', [
+      { type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'replace_file_content', args: { TargetFile: '"C:\\\\repo\\\\lib\\\\mcp-tools.mjs"' } }] },
+    ], { mtimeMs: nowMs - 1_000 });
+
+    writeMemberTranscript(appDataDir, 'tr-think-bold', [
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        thinking: '**阶段一：读旧代码**\n先看状态机实现。\n\n**阶段二：重构增量缓存**\n准备修改 board.jsonl 读取器。',
+        content: 'Done thinking',
+      },
+    ], { mtimeMs: nowMs - 1_000 });
+
+    // Previous turn planner followed by USER_INPUT -> must NOT leak old activity
+    writeMemberTranscript(appDataDir, 'tr-boundary-user', [
+      { type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-pro', tool_calls: [{ name: 'swarm_wait', args: {} }] },
+      { type: 'USER_INPUT', status: 'DONE', content: 'Start new task' },
+    ], { mtimeMs: nowMs - 1_000 });
+
+    // Previous turn planner + DONE SWARM_WAIT + SYSTEM_MESSAGE wakeup -> must NOT leak "等待留言板消息"
+    writeMemberTranscript(appDataDir, 'tr-boundary-wait', [
+      { type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-flash', tool_calls: [{ name: 'swarm_wait', args: {} }] },
+      { type: 'SWARM_WAIT', status: 'DONE', content: 'Woken up' },
+      { type: 'SYSTEM_MESSAGE', status: 'DONE', content: '[Board] new message' },
+    ], { mtimeMs: nowMs - 1_000 });
+
+    // Positional swarm_wait (GENERIC DONE) + SYSTEM_MESSAGE wakeup -> must NOT leak "等待留言板消息"
+    writeMemberTranscript(appDataDir, 'tr-boundary-pos', [
+      { type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'swarm_wait', args: {} }] },
+      { type: 'GENERIC', status: 'DONE', content: 'Sleeping' },
+      { type: 'SYSTEM_MESSAGE', status: 'DONE', content: '[Board] @w-boundary-pos wake up' },
+    ], { mtimeMs: nowMs - 1_000 });
+
+    const snap = getSwarmSnapshot(coordId, { appDataDir, nowMs, bypassCache: true });
+    const byName = new Map(snap.members.map((m) => [m.name, m]));
+
+    assert.equal(byName.get('w-read').activity, '读取 inbox.js');
+    assert.equal(byName.get('w-edit').activity, '编辑 swarm.mjs');
+    assert.equal(byName.get('w-write').activity, '写入 state.mjs');
+    assert.equal(byName.get('w-replace-win').activity, '编辑 mcp-tools.mjs');
+    assert.equal(byName.get('w-think-bold').activity, '阶段二：重构增量缓存');
+
+    assert.equal(byName.get('w-boundary-user').status, 'working');
+    assert.equal(byName.get('w-boundary-user').activity, null);
+    assert.equal(byName.get('w-boundary-user').model, 'gemini-4-pro');
+
+    assert.equal(byName.get('w-boundary-wait').status, 'working');
+    assert.equal(byName.get('w-boundary-wait').activity, null);
+    assert.equal(byName.get('w-boundary-wait').model, 'gemini-4-flash');
+
+    assert.equal(byName.get('w-boundary-pos').status, 'working');
+    assert.equal(byName.get('w-boundary-pos').activity, null);
+  });
+});
+
+test('swarm multi-channel unread & subscribe/unsubscribe control events filter non-visible channels and control rows', () => {
+  withTempAppData((appDataDir) => {
+    const coordId = 'coord-unread-ch';
+    createSwarmFixture(appDataDir, coordId, {
+      members: {
+        coordinator: { conversation_id: coordId, role: 'coordinator', channels: ['*'], last_read_seq: 1 },
+        backend: { conversation_id: 'w-be', role: 'worker', channels: ['main', 'be'], last_read_seq: 1 },
+        frontend: { conversation_id: 'w-fe', role: 'worker', channels: ['main', 'fe'], last_read_seq: 1 },
+        switcher: { conversation_id: 'w-sw', role: 'worker', channels: ['main', 'be'], last_read_seq: 1 },
+      },
+      board: [
+        { seq: 1, agent: 'coordinator', channel: 'main', text: 'kickoff' },
+        { seq: 2, agent: 'coordinator', control: { op: 'subscribe', channel: 'fe', members: ['switcher'] }, text: 'sub fe' },
+        { seq: 3, agent: 'coordinator', control: { op: 'unsubscribe', channel: 'be', members: ['switcher'] }, text: 'unsub be' },
+        { seq: 4, agent: 'coordinator', control: { op: 'unsubscribe', channel: 'main', members: ['switcher'] }, text: 'cannot unsub main' },
+        { seq: 5, agent: 'backend', channel: 'be', text: 'be update 1' },
+        { seq: 6, agent: 'backend', channel: 'be', text: 'be update 2' },
+        { seq: 7, agent: 'frontend', channel: 'fe', text: 'fe update 1' },
+        { seq: 8, agent: 'coordinator', channel: 'main', text: 'main update 1' },
+        { seq: 9, agent: 'coordinator', control: { op: 'archive', channel: 'temp' }, text: 'archive temp' },
+      ],
+    });
+
+    const snap = getSwarmSnapshot(coordId, { appDataDir, bypassCache: true });
+    const byName = new Map(snap.members.map((m) => [m.name, m]));
+
+    // Non-control messages with seq > 1 are seq 5 (be), 6 (be), 7 (fe), 8 (main) => 4 total
+    assert.equal(byName.get('coordinator').unread, 4); // ['*'] sees all 4 non-control messages
+    assert.equal(byName.get('backend').unread, 3); // main(8) + be(5,6)
+    assert.equal(byName.get('frontend').unread, 2); // main(8) + fe(7)
+    // switcher subscribed to fe and unsubscribed from be (main cannot be unsubscribed)
+    assert.deepEqual(byName.get('switcher').channels, ['main', 'fe']);
+    assert.equal(byName.get('switcher').unread, 2); // main(8) + fe(7), excludes be(5,6) and all control rows
+  });
+});
+
+test('swarm incremental caching: single transcript update reuses board & sibling transcript caches; board append parses delta only; in-place rewrite invalidates', () => {
+  withTempAppData((appDataDir) => {
+    const nowMs = Date.now();
+    const coordId = 'coord-cache-perf';
+    const w1Id = 'worker-cache-1';
+    const w2Id = 'worker-cache-2';
+
+    const swarmDir = createSwarmFixture(appDataDir, coordId, {
+      members: {
+        coordinator: { conversation_id: coordId, role: 'coordinator', wake_mode: 'mentions' },
+        w1: { conversation_id: w1Id, role: 'worker' },
+        w2: { conversation_id: w2Id, role: 'worker' },
+      },
+      board: [
+        { seq: 1, agent: 'coordinator', text: '@w1 start task 1', time: '2026-12-16 10:00:00' },
+        '{"seq":2,"agent":"w1","text":"half-written',
+      ],
+    });
+    const boardPath = path.join(swarmDir, 'board.jsonl');
+
+    writeMemberTranscript(appDataDir, w1Id, [
+      { step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'read_file', args: { Path: '"/a/b.js"' } }] },
+    ], { mtimeMs: nowMs - 2_000 });
+    writeMemberTranscript(appDataDir, w2Id, [
+      { step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: {} }] },
+    ], { mtimeMs: nowMs - 2_000 });
+
+    // 1. Initial read: 1 full board read, 2 transcript reads (w1 & w2; coordinator has no transcript)
+    const snap1 = getSwarmSnapshot(coordId, { appDataDir, nowMs, bypassCache: true });
+    assert.equal(snap1.totalMessages, 1); // half-written line 2 skipped
+    const st1 = getSwarmCacheStats();
+    assert.equal(st1.boardFullReads, 1);
+    assert.equal(st1.boardHits, 0);
+    assert.equal(st1.boardIncrementalHits, 0);
+    assert.equal(st1.transcriptReads, 2);
+    assert.equal(st1.transcriptHits, 0);
+
+    // 2. Update ONLY w1's transcript -> board hits exact cache, w2 hits transcript cache, ONLY w1 re-read
+    writeMemberTranscript(appDataDir, w1Id, [
+      { step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'read_file', args: { Path: '"/a/b.js"' } }] },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'edit_file', args: { Path: '"/a/b.js"' } }] },
+    ], { mtimeMs: nowMs - 1_000 });
+
+    const snap2 = getSwarmSnapshot(coordId, { appDataDir, nowMs, etag: snap1.etag });
+    assert.equal(snap2.unchanged, false);
+    assert.equal(snap2.members.find((m) => m.name === 'w1').activity, '编辑 b.js');
+    const st2 = getSwarmCacheStats();
+    assert.equal(st2.boardFullReads, 1, 'board.jsonl must NOT be re-read when only a transcript changed');
+    assert.equal(st2.boardHits, 1);
+    assert.equal(st2.transcriptReads, 3, 'only w1 transcript should be re-read');
+    assert.equal(st2.transcriptHits, 1, 'w2 transcript should hit cache');
+
+    // 3. Finish previously half-written line 2 and append line 3 -> incremental append hit (no full re-read!)
+    // Note: writeLines ended with '\n' after half-written line; let's first test appending valid new lines cleanly
+    fs.appendFileSync(
+      boardPath,
+      `${JSON.stringify({ seq: 3, agent: 'w1', text: '@w2 incremental msg 3', time: '2026-12-16 10:05:00' })}\n`,
+      'utf8',
+    );
+    const snap3 = getSwarmSnapshot(coordId, { appDataDir, nowMs, etag: snap2.etag });
+    assert.equal(snap3.unchanged, false);
+    assert.equal(snap3.head, 3);
+    assert.equal(snap3.totalMessages, 2);
+    assert.equal(snap3.messages[1].text, '@w2 incremental msg 3');
+    const st3 = getSwarmCacheStats();
+    assert.equal(st3.boardFullReads, 1, 'appending to board.jsonl must use incremental delta read');
+    assert.equal(st3.boardIncrementalHits, 1);
+    assert.equal(st3.transcriptHits, 3, 'both transcripts must hit cache on board append');
+
+    // 4. Test finishing a true trailing partial line without newline
+    fs.appendFileSync(boardPath, '{"seq":4,"agent":"w2","text":"part', 'utf8');
+    const snap4a = getSwarmSnapshot(coordId, { appDataDir, nowMs, etag: snap3.etag });
+    assert.equal(snap4a.totalMessages, 2); // incomplete line 4 not counted yet
+    fs.appendFileSync(boardPath, 'ial finished","time":"2026-12-16 10:06:00"}\n', 'utf8');
+    const snap4b = getSwarmSnapshot(coordId, { appDataDir, nowMs, etag: snap4a.etag });
+    assert.equal(snap4b.head, 4);
+    assert.equal(snap4b.totalMessages, 3);
+    assert.equal(snap4b.messages[2].text, 'partial finished');
+    assert.equal(getSwarmCacheStats().boardFullReads, 1, 'finishing partial line must remain incremental');
+
+    // 5. In-place overwrite with LARGER size & different head content -> head/tail check detects rewrite and triggers full re-parse
+    fs.writeFileSync(
+      boardPath,
+      `${[
+        JSON.stringify({ seq: 1, agent: 'coordinator', text: 'COMPLETELY REWRITTEN BOARD LINE ONE WITH EXTRA PADDING' }),
+        JSON.stringify({ seq: 2, agent: 'w1', text: 'REWRITTEN LINE TWO WITH MORE PADDING TO EXCEED PREV SIZE' }),
+        JSON.stringify({ seq: 3, agent: 'w2', text: 'REWRITTEN LINE THREE WITH EVEN MORE PADDING TO BE BIGGER' }),
+        JSON.stringify({ seq: 4, agent: 'coordinator', text: 'REWRITTEN LINE FOUR FINAL' }),
+      ].join('\n')}\n`,
+      'utf8',
+    );
+    const snap5 = getSwarmSnapshot(coordId, { appDataDir, nowMs, etag: snap4b.etag });
+    assert.equal(snap5.totalMessages, 4);
+    assert.equal(snap5.messages[0].text, 'COMPLETELY REWRITTEN BOARD LINE ONE WITH EXTRA PADDING');
+    assert.equal(getSwarmCacheStats().boardFullReads, 2, 'rewritten board must invalidate incremental cache');
   });
 });

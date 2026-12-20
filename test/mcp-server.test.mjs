@@ -1139,10 +1139,11 @@ test('mcp-tools: lead_decision_list and lead_mode_status pass through steps and 
   };
 
   try {
-    // 1. No active session -> lead_decision_list.steps is [] and lead_mode_status.stepCount is 0
+    // 1. No active session -> lead_decision_list.steps is [], cwd is null, and lead_mode_status.stepCount is 0
     const emptyList = handleToolCall('lead_decision_list', {}, env);
     assert.equal(emptyList.isError, undefined);
     assert.equal(emptyList.structuredContent.conversationId, null);
+    assert.equal(emptyList.structuredContent.cwd, null);
     assert.deepEqual(emptyList.structuredContent.steps, []);
 
     const emptyStatus = handleToolCall('lead_mode_status', {}, env);
@@ -1173,6 +1174,7 @@ test('mcp-tools: lead_decision_list and lead_mode_status pass through steps and 
 
     const listRes = handleToolCall('lead_decision_list', { conversation_id: convId }, env);
     assert.equal(listRes.isError, undefined);
+    assert.equal(listRes.structuredContent.cwd, path.resolve(workspaceDir));
     assert.deepEqual(listRes.structuredContent.tasks, []);
     assert.deepEqual(listRes.structuredContent.steps, expectedSteps);
     assert.match(listRes.content[0].text, /进度清单（1\/3）：/);

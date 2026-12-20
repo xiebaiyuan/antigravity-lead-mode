@@ -55,45 +55,131 @@ function collectFilesRecursive(dir) {
   return results;
 }
 
-test('state: resolveDataDir respects env priority and ignores unresolved placeholders', () => {
-  const customLead = path.join(os.tmpdir(), 'custom-lead-data');
-  const customPlugin = path.join(os.tmpdir(), 'custom-plugin-data');
-  const defaultDir = path.join(
-    os.homedir(),
-    '.gemini',
-    'config',
-    'plugin-data',
-    'antigravity-lead-mode',
-  );
+test('state: resolveDataDir respects env priority, derives from appDataDir/execDataDir, ignores placeholders, and probes fallback', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lead-resolve-datadir-'));
+  try {
+    const customLead = path.join(tmpRoot, 'custom-lead-data');
+    const customPlugin = path.join(tmpRoot, 'custom-plugin-data');
+    const customSidecarApp = path.join(tmpRoot, 'custom-sidecar-app');
+    const customApp = path.join(tmpRoot, 'custom-app');
+    const execApp = path.join(tmpRoot, 'exec-app');
+    const execDataDir = path.join(execApp, 'sidecar_data', 'antigravity-lead-mode', 'lead_panel', 'data');
+    fs.mkdirSync(execDataDir, { recursive: true });
 
-  // 1. LEAD_MODE_DATA_DIR takes top priority over PLUGIN_DATA
-  assert.equal(
-    resolveDataDir({ LEAD_MODE_DATA_DIR: customLead, PLUGIN_DATA: customPlugin }),
-    path.resolve(customLead),
-  );
+    // 1. LEAD_MODE_DATA_DIR takes top priority over everything
+    assert.equal(
+      resolveDataDir({
+        LEAD_MODE_DATA_DIR: customLead,
+        PLUGIN_DATA: customPlugin,
+        ANTIGRAVITY_SIDECAR_APP_DATA_DIR: customSidecarApp,
+        ANTIGRAVITY_APP_DATA_DIR: customApp,
+      }),
+      path.resolve(customLead),
+    );
 
-  // 2. Falls back to PLUGIN_DATA when LEAD_MODE_DATA_DIR is absent or blank
-  assert.equal(
-    resolveDataDir({ LEAD_MODE_DATA_DIR: '   ', PLUGIN_DATA: customPlugin }),
-    path.resolve(customPlugin),
-  );
+    // 2. Falls back to PLUGIN_DATA when LEAD_MODE_DATA_DIR is absent or blank
+    assert.equal(
+      resolveDataDir({
+        LEAD_MODE_DATA_DIR: '   ',
+        PLUGIN_DATA: customPlugin,
+        ANTIGRAVITY_SIDECAR_APP_DATA_DIR: customSidecarApp,
+      }),
+      path.resolve(customPlugin),
+    );
 
-  // 3. Ignores unresolved placeholder "${PLUGIN_DATA}" and "${LEAD_MODE_DATA_DIR}"
-  assert.equal(
-    resolveDataDir({ PLUGIN_DATA: '${PLUGIN_DATA}' }),
-    defaultDir,
-  );
-  assert.equal(
-    resolveDataDir({ LEAD_MODE_DATA_DIR: '${LEAD_MODE_DATA_DIR}', PLUGIN_DATA: customPlugin }),
-    path.resolve(customPlugin),
-  );
-  assert.equal(
-    resolveDataDir({ LEAD_MODE_DATA_DIR: '/tmp/${PLUGIN_DATA}/sub', PLUGIN_DATA: '${PLUGIN_DATA}' }),
-    defaultDir,
-  );
+    // 3. ANTIGRAVITY_SIDECAR_APP_DATA_DIR takes precedence over ANTIGRAVITY_APP_DATA_DIR
+    assert.equal(
+      resolveDataDir({
+        ANTIGRAVITY_SIDECAR_APP_DATA_DIR: customSidecarApp,
+        ANTIGRAVITY_APP_DATA_DIR: customApp,
+      }),
+      path.join(path.resolve(customSidecarApp), 'plugin_data', 'antigravity-lead-mode'),
+    );
 
-  // 4. Empty env falls back to default directory
-  assert.equal(resolveDataDir({}), defaultDir);
+    // 4. ANTIGRAVITY_APP_DATA_DIR derives <appDataDir>/plugin_data/antigravity-lead-mode
+    assert.equal(
+      resolveDataDir({ ANTIGRAVITY_APP_DATA_DIR: customApp }),
+      path.join(path.resolve(customApp), 'plugin_data', 'antigravity-lead-mode'),
+    );
+
+    // 5. ANTIGRAVITY_EXECUTABLE_DATA_DIR derives via sidecar_data ancestor
+    assert.equal(
+      resolveDataDir({ ANTIGRAVITY_EXECUTABLE_DATA_DIR: execDataDir }),
+      path.join(path.resolve(execApp), 'plugin_data', 'antigravity-lead-mode'),
+    );
+
+    // 6. Ignores unresolved placeholders across all env variables
+    const cleanHome = path.join(tmpRoot, 'home-clean');
+    fs.mkdirSync(cleanHome, { recursive: true });
+    const cleanLegacyDefault = path.join(
+      cleanHome,
+      '.gemini',
+      'config',
+      'plugin-data',
+      'antigravity-lead-mode',
+    );
+    assert.equal(
+      resolveDataDir({ PLUGIN_DATA: '${PLUGIN_DATA}' }, { homeDir: cleanHome }),
+      cleanLegacyDefault,
+    );
+    assert.equal(
+      resolveDataDir({ LEAD_MODE_DATA_DIR: '${LEAD_MODE_DATA_DIR}', PLUGIN_DATA: customPlugin }),
+      path.resolve(customPlugin),
+    );
+    assert.equal(
+      resolveDataDir(
+        {
+          LEAD_MODE_DATA_DIR: '/tmp/${PLUGIN_DATA}/sub',
+          PLUGIN_DATA: '${PLUGIN_DATA}',
+          ANTIGRAVITY_SIDECAR_APP_DATA_DIR: '${ANTIGRAVITY_SIDECAR_APP_DATA_DIR}',
+          ANTIGRAVITY_APP_DATA_DIR: customApp,
+        },
+        { homeDir: cleanHome },
+      ),
+      path.join(path.resolve(customApp), 'plugin_data', 'antigravity-lead-mode'),
+    );
+    assert.equal(resolveDataDir({}, { homeDir: cleanHome }), cleanLegacyDefault);
+
+    // 7. When no env is set and ~/.gemini/antigravity/plugin_data/antigravity-lead-mode exists (and legacy absent), probe finds it
+    const probeHome = path.join(tmpRoot, 'home-with-plugin-data');
+    const probedAntigravityDir = path.join(
+      probeHome,
+      '.gemini',
+      'antigravity',
+      'plugin_data',
+      'antigravity-lead-mode',
+    );
+    fs.mkdirSync(probedAntigravityDir, { recursive: true });
+    assert.equal(resolveDataDir({}, { homeDir: probeHome }), probedAntigravityDir);
+
+    // If legacy ~/.gemini/config/plugin-data/antigravity-lead-mode ALSO exists, legacy takes precedence
+    const legacyInProbeHome = path.join(
+      probeHome,
+      '.gemini',
+      'config',
+      'plugin-data',
+      'antigravity-lead-mode',
+    );
+    fs.mkdirSync(legacyInProbeHome, { recursive: true });
+    assert.equal(resolveDataDir({}, { homeDir: probeHome }), legacyInProbeHome);
+
+    // 8. Real os.homedir() fallback matches live host filesystem state deterministically
+    const realHome = os.homedir();
+    const realLegacy = path.join(realHome, '.gemini', 'config', 'plugin-data', 'antigravity-lead-mode');
+    const realAgy = path.join(realHome, '.gemini', 'antigravity', 'plugin_data', 'antigravity-lead-mode');
+    const realAgyIde = path.join(realHome, '.gemini', 'antigravity-ide', 'plugin_data', 'antigravity-lead-mode');
+    const expectedRealDefault = fs.existsSync(realLegacy)
+      ? realLegacy
+      : fs.existsSync(realAgy)
+        ? realAgy
+        : fs.existsSync(realAgyIde)
+          ? realAgyIde
+          : realLegacy;
+    assert.equal(resolveDataDir({}), expectedRealDefault);
+    assert.equal(resolveDataDir({ PLUGIN_DATA: '${PLUGIN_DATA}' }), expectedRealDefault);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
 
 test('state: sanitizeEffort blocks path traversal and strips illegal characters', () => {
@@ -291,6 +377,44 @@ test('state: isSubagentMetadata, parseSourceMetadata, and detectSourceContext cl
     assert.equal(subCtx.isLeadTeammate, true);
     assert.equal(subCtx.isSubagent, true);
     assert.equal(subCtx.isLeadRoot, false);
+
+    // Fallback to ANTIGRAVITY_CONVERSATION_ID / ANTIGRAVITY_ROOT_CONVERSATION_ID when SOURCE_METADATA is absent
+    const envRootCtx = detectSourceContext(
+      {},
+      { ANTIGRAVITY_CONVERSATION_ID: rootId },
+      dataDir,
+    );
+    assert.equal(envRootCtx.role, 'lead_root');
+    assert.equal(envRootCtx.currentId, rootId);
+    assert.equal(envRootCtx.rootId, rootId);
+    assert.equal(envRootCtx.isLeadRoot, true);
+
+    const envSubCtx = detectSourceContext(
+      {},
+      {
+        ANTIGRAVITY_CONVERSATION_ID: subId,
+        ANTIGRAVITY_ROOT_CONVERSATION_ID: rootId,
+      },
+      dataDir,
+    );
+    assert.equal(envSubCtx.role, 'lead_teammate');
+    assert.equal(envSubCtx.currentId, subId);
+    assert.equal(envSubCtx.rootId, rootId);
+    assert.equal(envSubCtx.isLeadTeammate, true);
+    assert.equal(envSubCtx.isSubagent, true);
+
+    // Unresolved placeholders in env fallback IDs are ignored safely
+    const placeholderCtx = detectSourceContext(
+      {},
+      {
+        ANTIGRAVITY_CONVERSATION_ID: '${ANTIGRAVITY_CONVERSATION_ID}',
+        ANTIGRAVITY_ROOT_CONVERSATION_ID: '${ANTIGRAVITY_ROOT_CONVERSATION_ID}',
+      },
+      dataDir,
+    );
+    assert.equal(placeholderCtx.role, 'normal');
+    assert.equal(placeholderCtx.currentId, null);
+    assert.equal(placeholderCtx.rootId, null);
   });
 });
 
