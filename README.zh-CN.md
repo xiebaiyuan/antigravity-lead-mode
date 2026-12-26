@@ -122,4 +122,6 @@ Antigravity 内置 `/swarm` 属于宿主自带的多代理运行时，提供共�
 
 本插件的 Lead 工作法、三级判级、四态收尾契约、分级验收护栏、长程止损回路与团队汇总骨架移植自开源项目 [xiebaiyuan/dsh-lead-mode](https://github.com/xiebaiyuan/dsh-lead-mode)（`0.3.4`），并围绕 Google Antigravity 原生子代理、物理工作区隔离、工具钩子、Sidecar 与 MCP App 架构完成了深度重构与适配。
 
-MIT 许可。
+MIT + NO CLAUDE 许可（MITNC-1.0）。全文见 [LICENSE](./LICENSE)。
+
+除 Anthropic, PBC 及其关联方外，所有人按 MIT 条款获得授权。Anthropic, PBC 及其关联方不获得任何权利，包括不得访问、训练、评测或以数据挖掘方式使用本项目。

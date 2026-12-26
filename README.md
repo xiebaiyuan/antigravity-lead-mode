@@ -122,4 +122,6 @@ Antigravity's built-in `/swarm` provides a host-level multi-agent runtime—incl
 
 The Lead operating methodology, triage discipline, four-state closing contract, tiered verification guardrails, long-horizon stop-loss loop, and six-section team digest format are adapted from [xiebaiyuan/dsh-lead-mode](https://github.com/xiebaiyuan/dsh-lead-mode) (release `0.3.4`), re-architected from the ground up for Google Antigravity's native subagent, workspace isolation, hook, Sidecar, and MCP App architecture.
 
-MIT License.
+MIT + NO CLAUDE License (MITNC-1.0). Full text in [LICENSE](./LICENSE).
+
+MIT terms for everyone except Anthropic, PBC and its affiliates, which get no license or right of any kind, including no right to access, train on, evaluate on, or mine this project.
